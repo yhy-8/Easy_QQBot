@@ -65,6 +65,19 @@ def test_unknown_api_type(logger, monkeypatch):
     assert any("未知 api_type" in m for m in _warnings(logger))
 
 
+def test_third_search_validation_warnings(logger, monkeypatch):
+    monkeypatch.setattr(ea, "ENABLE_THIRD_SEARCH", True)
+    monkeypatch.setattr(ea, "THIRD_SEARCH_PROVIDER", "unregistered")
+    run(ea.validate_configuration())
+    assert any("未注册" in m for m in _warnings(logger))
+
+    logger.records.clear()
+    monkeypatch.setattr(ea, "THIRD_SEARCH_PROVIDER", "deepseek")
+    monkeypatch.setattr(ea, "THIRD_SEARCH_CONFIGS", {"deepseek": {"api_key": ""}})
+    run(ea.validate_configuration())
+    assert any("缺少配置或 api_key" in m for m in _warnings(logger))
+
+
 # --------------------------------------------------------------------------
 # HTTP 会话
 # --------------------------------------------------------------------------

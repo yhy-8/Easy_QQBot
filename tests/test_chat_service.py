@@ -188,17 +188,22 @@ def test_complete_gemini_native_search(temp_db, fake_session, monkeypatch):
     assert session.requests[0]["json"]["tools"] == [{"googleSearch": {}}]
 
 
+def _enable_third(monkeypatch, provider="bocha"):
+    monkeypatch.setattr(ea, "ENABLE_THIRD_SEARCH", True)
+    monkeypatch.setattr(ea, "THIRD_SEARCH_PROVIDER", provider)
+    monkeypatch.setattr(ea, "THIRD_SEARCH_CONFIGS", {provider: {"api_key": "k"}})
+    monkeypatch.setattr(ea, "MAX_SEARCH_ROUNDS", 2)
+
+
 def test_complete_third_search_flow(temp_db, fake_session, monkeypatch):
     _seed_history(temp_db)
-    monkeypatch.setattr(ea, "ENABLE_THIRD_SEARCH", True)
-    monkeypatch.setattr(ea, "THIRD_SEARCH_API_KEY", "bocha")
-    monkeypatch.setattr(ea, "MAX_SEARCH_ROUNDS", 2)
+    _enable_third(monkeypatch)
     selection = _selection(monkeypatch, _base_config(search=False))
 
-    async def fake_bocha(args):
+    async def fake_dispatch(args):
         return "SEARCH RESULT", 2
 
-    monkeypatch.setattr(ea, "_bocha_from_tool_input", fake_bocha)
+    monkeypatch.setattr(ea, "_dispatch_web_search", fake_dispatch)
     fake_session([
         FakeResponse(200, {"choices": [{"message": {"tool_calls": [
             {"id": "c1", "type": "function",
@@ -256,15 +261,13 @@ def test_complete_openai_native_search(temp_db, fake_session, monkeypatch):
 
 def test_complete_anthropic_third_search(temp_db, fake_session, monkeypatch):
     _seed_history(temp_db)
-    monkeypatch.setattr(ea, "ENABLE_THIRD_SEARCH", True)
-    monkeypatch.setattr(ea, "THIRD_SEARCH_API_KEY", "bocha")
-    monkeypatch.setattr(ea, "MAX_SEARCH_ROUNDS", 2)
+    _enable_third(monkeypatch, provider="deepseek")
     selection = _selection(monkeypatch, _base_config(api_type="anthropic", search=False))
 
-    async def fake_bocha(args):
+    async def fake_dispatch(args):
         return "SEARCH RESULT", 2
 
-    monkeypatch.setattr(ea, "_bocha_from_tool_input", fake_bocha)
+    monkeypatch.setattr(ea, "_dispatch_web_search", fake_dispatch)
     fake_session([
         FakeResponse(200, {"content": [
             {"type": "tool_use", "id": "t1", "name": "web_search", "input": {"query": "q"}}]}),
@@ -279,15 +282,13 @@ def test_complete_anthropic_third_search(temp_db, fake_session, monkeypatch):
 
 def test_complete_gemini_third_search(temp_db, fake_session, monkeypatch):
     _seed_history(temp_db)
-    monkeypatch.setattr(ea, "ENABLE_THIRD_SEARCH", True)
-    monkeypatch.setattr(ea, "THIRD_SEARCH_API_KEY", "bocha")
-    monkeypatch.setattr(ea, "MAX_SEARCH_ROUNDS", 2)
+    _enable_third(monkeypatch)
     selection = _selection(monkeypatch, _base_config(api_type="gemini", search=False))
 
-    async def fake_bocha(args):
+    async def fake_dispatch(args):
         return "SEARCH RESULT", 2
 
-    monkeypatch.setattr(ea, "_bocha_from_tool_input", fake_bocha)
+    monkeypatch.setattr(ea, "_dispatch_web_search", fake_dispatch)
     fake_session([
         FakeResponse(200, {"candidates": [{"content": {"role": "model", "parts": [
             {"functionCall": {"name": "web_search", "args": {"query": "q"}, "id": "c1"}}]}}]}),

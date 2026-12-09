@@ -81,9 +81,9 @@ def test_new_conversation_uses_dynamic_length(loaders):
     assert loaders["history_calls"] == 1
 
     session = ea._group_session[GROUP]
-    assert session["active"] is True
-    assert session["watermark_rowid"] == 2
-    assert session["last_bot_ts"] > 0
+    assert session.active is True
+    assert session.watermark_rowid == 2
+    assert session.last_bot_ts > 0
     assert "--- 真实群聊历史记录 ---" in final
     assert "问题" in final
 
@@ -92,12 +92,12 @@ def test_new_conversation_without_history_has_no_block(loaders):
     _, final, rows = _prompts(loaders)
     assert rows == []
     assert "--- 真实群聊历史记录 ---" not in final
-    assert ea._group_session[GROUP]["active"] is True
+    assert ea._group_session[GROUP].active is True
 
 
 def test_new_conversation_empty_history_keeps_watermark_zero(loaders):
     _prompts(loaders)
-    assert ea._group_session[GROUP]["watermark_rowid"] == 0
+    assert ea._group_session[GROUP].watermark_rowid == 0
 
 
 # --------------------------------------------------------------------------
@@ -112,7 +112,7 @@ def test_continuation_appends_and_keeps_prefix(loaders):
     assert loaders["dynamic_calls"] == 1  # 延续不再调用前置 AI
     assert loaders["after_calls"] == 1
     assert [r[4] for r in rows2] == [1, 2, 3]
-    assert ea._group_session[GROUP]["watermark_rowid"] == 3
+    assert ea._group_session[GROUP].watermark_rowid == 3
 
     loaders["increments"] = [_row(3, "c"), _row(4, "d")]
     _, third, rows3 = _prompts(loaders, message_id="m3", user_input="q3")
@@ -130,7 +130,7 @@ def test_continuation_without_new_messages(loaders):
     _prompts(loaders, message_id="m1")
     _, _, rows = _prompts(loaders, message_id="m2")
     assert [r[4] for r in rows] == [1]
-    assert ea._group_session[GROUP]["watermark_rowid"] == 1
+    assert ea._group_session[GROUP].watermark_rowid == 1
 
 
 def test_continuation_from_empty_base_loads_all(loaders):
@@ -141,42 +141,42 @@ def test_continuation_from_empty_base_loads_all(loaders):
 
 
 # --------------------------------------------------------------------------
-# 窗口过期
+# 窗口过期与上限重置
 # --------------------------------------------------------------------------
 def test_window_expiry_starts_new_conversation(loaders):
     loaders["history"] = [_row(1, "a")]
     _prompts(loaders, message_id="m1")
-    ea._group_session[GROUP]["last_bot_ts"] -= (ea.CONTEXT_CACHE_WINDOW + 5)
+    ea._group_session[GROUP].last_bot_ts -= (ea.CONTEXT_CACHE_WINDOW + 5)
 
     loaders["history"] = [_row(9, "fresh")]
     _, _, rows = _prompts(loaders, message_id="m2")
     assert loaders["dynamic_calls"] == 2
     assert rows == loaders["history"]
-    assert ea._group_session[GROUP]["watermark_rowid"] == 9
+    assert ea._group_session[GROUP].watermark_rowid == 9
 
 
-def test_should_extend_conversation_requires_active_and_window():
-    loaders_session = ea._get_group_session(GROUP)
-    assert ea._should_extend_conversation(GROUP) is False
-    loaders_session["active"] = True
-    loaders_session["last_bot_ts"] = int(__import__("time").time())
-    assert ea._should_extend_conversation(GROUP) is True
-    loaders_session["last_bot_ts"] -= (ea.CONTEXT_CACHE_WINDOW + 1)
-    assert ea._should_extend_conversation(GROUP) is False
+def test_group_session_can_extend_requires_active_and_window():
+    sess = ea._get_group_session(GROUP)
+    assert sess.can_extend() is False
+    sess.active = True
+    sess.last_bot_ts = int(__import__("time").time())
+    assert sess.can_extend() is True
+    sess.last_bot_ts -= (ea.CONTEXT_CACHE_WINDOW + 1)
+    assert sess.can_extend() is False
 
 
 def test_session_max_history_triggers_new_conversation(loaders, monkeypatch):
     monkeypatch.setattr(ea, "SESSION_MAX_HISTORY", 3)
     loaders["history"] = [_row(1, "a"), _row(2, "b")]
     _prompts(loaders, message_id="m1")
-    assert ea._group_session[GROUP]["last_extended"] is False
+    assert ea._group_session[GROUP].last_extended is False
 
     # 2 + 1 == 3（正好在上限内，继续延续会话）
     loaders["increments"] = [_row(3, "c")]
     _, _, rows2 = _prompts(loaders, message_id="m2")
     assert loaders["dynamic_calls"] == 1
     assert [r[4] for r in rows2] == [1, 2, 3]
-    assert ea._group_session[GROUP]["last_extended"] is True
+    assert ea._group_session[GROUP].last_extended is True
 
     # 3 + 1 == 4 > 3（超过上限，触发新对话重算）
     loaders["increments"] = [_row(3, "c"), _row(4, "d")]
@@ -184,11 +184,11 @@ def test_session_max_history_triggers_new_conversation(loaders, monkeypatch):
     _, _, rows3 = _prompts(loaders, message_id="m3")
     assert loaders["dynamic_calls"] == 2
     assert [r[4] for r in rows3] == [3, 4]
-    assert ea._group_session[GROUP]["last_extended"] is False
+    assert ea._group_session[GROUP].last_extended is False
 
-    # base_rows 本身已超出上限时，_should_extend_conversation 直接返回 False
-    ea._group_session[GROUP]["base_rows"] = [_row(i, str(i)) for i in range(4)]
-    assert ea._should_extend_conversation(GROUP) is False
+    # base_rows 本身已超出上限时，can_extend 直接返回 False
+    ea._group_session[GROUP].base_rows = [_row(i, str(i)) for i in range(4)]
+    assert ea._group_session[GROUP].can_extend() is False
 
 
 # --------------------------------------------------------------------------
@@ -201,8 +201,8 @@ def test_sessions_are_isolated_per_group(loaders):
     run(ea.ChatService.build_prompts(
         FakeBot(), FakeEvent(group_id=20002, message_id="x1"),
         _selection(), "hi", "qq", "grp", []))
-    assert ea._group_session[GROUP]["base_rows"][-1][4] == 1
-    assert ea._group_session[20002]["base_rows"][-1][4] == 9
+    assert ea._group_session[GROUP].base_rows[-1][4] == 1
+    assert ea._group_session[20002].base_rows[-1][4] == 9
 
 
 # --------------------------------------------------------------------------

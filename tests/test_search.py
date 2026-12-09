@@ -1,4 +1,4 @@
-"""第三方搜索：freshness 校验、博查调用、工具参数适配。"""
+"""第三方搜索提供方：BochaSearchProvider / DeepSeekSearchProvider 与统一分发。"""
 
 from __future__ import annotations
 
@@ -10,251 +10,231 @@ import easy_ai as ea
 from conftest import FakeResponse, run
 
 
+BOCHA_CFG = {
+    "api_key": "bk",
+    "api_url": "https://api.bocha.cn/v1/web-search",
+    "default_count": 25,
+    "default_summary": True,
+}
+
+DEEPSEEK_CFG = {
+    "api_key": "dk",
+    "api_url": "https://api.deepseek.com/v1/tools/search",
+    "default_count": 10,
+    "default_need_content": False,
+    "localization": "",
+}
+
+
 # --------------------------------------------------------------------------
-# _is_valid_search_freshness
+# BochaSearchProvider.is_valid_freshness
 # --------------------------------------------------------------------------
 @pytest.mark.parametrize(
     "value",
     ["noLimit", "oneDay", "oneWeek", "oneMonth", "oneYear",
      "2026-01-01", "2026-12-31", "2026-01-01..2026-12-31", "2028-02-29"],
 )
-def test_freshness_valid(value):
-    assert ea._is_valid_search_freshness(value) is True
+def test_bocha_freshness_valid(value):
+    assert ea.BochaSearchProvider.is_valid_freshness(value) is True
 
 
 @pytest.mark.parametrize(
     "value",
     ["", "yesterday", "2026-13-01", "2026-02-30", "2026-02-29", "2026-1-1",
-     "2026-12-31..2026-01-01", 5, None, True, ["noLimit"]],
+     "2026-12-31..2026-01-01", "2026-02-30..2026-03-01", "2026-01-01..2026-02-30",
+     "9999-99-99..9999-99-99", 5, None, True, ["noLimit"]],
 )
-def test_freshness_invalid(value):
-    assert ea._is_valid_search_freshness(value) is False
+def test_bocha_freshness_invalid(value):
+    assert ea.BochaSearchProvider.is_valid_freshness(value) is False
 
 
 # --------------------------------------------------------------------------
-# bocha_search
+# BochaSearchProvider.search & run_tool_call
 # --------------------------------------------------------------------------
-def _payload(results):
+def _bocha_payload(results):
     return {"code": 200, "data": {"webPages": {"value": results}}}
 
 
-def _bocha(fake_session, responses, **kwargs):
-    session = fake_session(responses)
-    result = run(ea.bocha_search(kwargs.pop("query", "q"), **kwargs))
-    return result, session
+def test_bocha_early_rejects():
+    assert run(ea.BochaSearchProvider.search({"api_key": ""}, "q")) == ("", 0, False)
+    assert run(ea.BochaSearchProvider.search(BOCHA_CFG, "")) == ("", 0, False)
+    assert run(ea.BochaSearchProvider.search(BOCHA_CFG, "q", freshness="bogus")) == ("", 0, False)
 
 
-def test_bocha_no_key(monkeypatch):
-    monkeypatch.setattr(ea, "THIRD_SEARCH_API_KEY", "")
-    assert run(ea.bocha_search("q")) == ("", 0, False)
-
-
-def test_bocha_empty_query(monkeypatch):
-    monkeypatch.setattr(ea, "THIRD_SEARCH_API_KEY", "k")
-    assert run(ea.bocha_search("")) == ("", 0, False)
-
-
-def test_bocha_invalid_freshness(monkeypatch):
-    monkeypatch.setattr(ea, "THIRD_SEARCH_API_KEY", "k")
-    assert run(ea.bocha_search("q", freshness="bogus")) == ("", 0, False)
-
-
-def test_bocha_formats_results(fake_session, monkeypatch):
-    monkeypatch.setattr(ea, "THIRD_SEARCH_API_KEY", "k")
+def test_bocha_formats_results_and_dedups_summary(fake_session):
     results = [
         {"name": "标题A", "url": "https://a", "snippet": "摘要A", "summary": "概要A",
          "siteName": "站点A", "datePublished": "2026-01-01"},
         {"name": "标题B", "url": "https://b", "snippet": "摘要B", "summary": "摘要B"},
+        {"snippet": "仅摘要"},
     ]
-    (text, count, ok), session = _bocha(fake_session, [FakeResponse(200, _payload(results))])
-    assert ok is True
-    assert count == 2
+    fake_session([FakeResponse(200, _bocha_payload(results))])
+    text, count, ok = run(ea.BochaSearchProvider.search(BOCHA_CFG, "q"))
+    assert ok is True and count == 3
     assert text.startswith("[网络搜索结果]")
     assert "1. 标题：标题A" in text
-    assert "   链接：https://a" in text
-    assert "   来源：站点A" in text
-    assert "   时间：2026-01-01" in text
-    assert "   摘要：摘要A" in text
+    assert "   来源：站点A" in text and "   时间：2026-01-01" in text
     assert "   全文概要：概要A" in text
-    # summary == snippet 时不重复输出全文概要
     assert text.count("摘要B") == 1
+    assert "3. 搜索结果" in text
 
 
-def test_bocha_no_results_is_success(fake_session, monkeypatch):
-    monkeypatch.setattr(ea, "THIRD_SEARCH_API_KEY", "k")
-    (text, count, ok), _ = _bocha(fake_session, [FakeResponse(200, _payload([]))])
-    assert (text, count, ok) == ("", 0, True)
+def test_bocha_empty_and_invalid_items(fake_session):
+    fake_session([FakeResponse(200, _bocha_payload([]))])
+    assert run(ea.BochaSearchProvider.search(BOCHA_CFG, "q")) == ("", 0, True)
 
+    fake_session([FakeResponse(200, {"code": 200, "data": {"webPages": {}}})])
+    assert run(ea.BochaSearchProvider.search(BOCHA_CFG, "q")) == ("", 0, True)
 
-def test_bocha_non_200(fake_session, monkeypatch):
-    monkeypatch.setattr(ea, "THIRD_SEARCH_API_KEY", "k")
-    (text, count, ok), _ = _bocha(fake_session, [FakeResponse(500, text="boom")])
-    assert (text, count, ok) == ("", 0, False)
+    fake_session([FakeResponse(200, _bocha_payload(["bad", {"name": ""}, {"name": "ok"}]))])
+    text, count, ok = run(ea.BochaSearchProvider.search(BOCHA_CFG, "q"))
+    assert ok is True and count == 1 and "ok" in text
 
-
-def test_bocha_bad_json(fake_session, monkeypatch):
-    monkeypatch.setattr(ea, "THIRD_SEARCH_API_KEY", "k")
-    resp = FakeResponse(200, raise_json=ValueError("bad json"), text="not json")
-    (text, count, ok), _ = _bocha(fake_session, [resp])
-    assert (text, count, ok) == ("", 0, False)
-
-
-@pytest.mark.parametrize("code", [400, "400", 500, None])
-def test_bocha_api_failure_code(fake_session, monkeypatch, code):
-    monkeypatch.setattr(ea, "THIRD_SEARCH_API_KEY", "k")
-    resp = FakeResponse(200, {"code": code, "msg": "bad", "log_id": "x"})
-    (text, count, ok), _ = _bocha(fake_session, [resp])
-    assert (text, count, ok) == ("", 0, False)
+    fake_session([FakeResponse(200, _bocha_payload(["bad"]))])
+    assert run(ea.BochaSearchProvider.search(BOCHA_CFG, "q")) == ("", 0, True)
 
 
 @pytest.mark.parametrize(
-    "payload",
+    "response",
     [
-        {"code": 200},                                   # 缺 data
-        {"code": 200, "data": "x"},                      # data 非对象
-        {"code": 200, "data": {}},                       # 缺 webPages
-        {"code": 200, "data": {"webPages": {"value": "x"}}},  # value 非列表
+        FakeResponse(500, text="boom"),
+        FakeResponse(200, raise_json=ValueError("bad json"), text="not json"),
+        FakeResponse(200, ["not-a-dict"]),
+        FakeResponse(200, {"code": 400, "msg": "bad", "log_id": "x"}),
+        FakeResponse(200, {"code": 200}),
+        FakeResponse(200, {"code": 200, "data": "x"}),
+        FakeResponse(200, {"code": 200, "data": {}}),
+        FakeResponse(200, {"code": 200, "data": {"webPages": {"value": "x"}}}),
+        asyncio.TimeoutError(),
+        RuntimeError("network"),
     ],
 )
-def test_bocha_malformed_payload(fake_session, monkeypatch, payload):
-    monkeypatch.setattr(ea, "THIRD_SEARCH_API_KEY", "k")
-    (text, count, ok), _ = _bocha(fake_session, [FakeResponse(200, payload)])
-    assert (text, count, ok) == ("", 0, False)
+def test_bocha_error_responses(fake_session, response):
+    fake_session([response])
+    assert run(ea.BochaSearchProvider.search(BOCHA_CFG, "q")) == ("", 0, False)
 
 
-def test_bocha_missing_value_is_no_result(fake_session, monkeypatch):
-    # webPages 存在但缺 value 时，按“无结果”处理（成功且 0 条）
-    monkeypatch.setattr(ea, "THIRD_SEARCH_API_KEY", "k")
-    (text, count, ok), _ = _bocha(fake_session, [FakeResponse(200, {"code": 200, "data": {"webPages": {}}})])
-    assert (text, count, ok) == ("", 0, True)
+def test_bocha_count_summary_and_optional_fields(fake_session):
+    for raw_count, expected in [(999, 50), (0, 1), ("25", 25), (True, 25)]:
+        session = fake_session([FakeResponse(200, _bocha_payload([]))])
+        run(ea.BochaSearchProvider.search(BOCHA_CFG, "q", count=raw_count, summary="yes"))
+        body = session.requests[0]["json"]
+        assert body["count"] == expected
+        assert body["summary"] is True
+        assert "include" not in body and "exclude" not in body
 
-
-def test_bocha_skips_invalid_items(fake_session, monkeypatch):
-    monkeypatch.setattr(ea, "THIRD_SEARCH_API_KEY", "k")
-    results = [
-        "not-a-dict",
-        {"name": "", "url": "", "snippet": "", "summary": ""},  # 全空
-        {"name": "有效", "url": "https://ok"},
-    ]
-    (text, count, ok), _ = _bocha(fake_session, [FakeResponse(200, _payload(results))])
-    assert ok is True
-    assert count == 1
-    assert "有效" in text
-
-
-def test_bocha_all_items_invalid_is_success_with_zero(fake_session, monkeypatch):
-    monkeypatch.setattr(ea, "THIRD_SEARCH_API_KEY", "k")
-    (text, count, ok), _ = _bocha(fake_session, [FakeResponse(200, _payload(["bad"]))])
-    assert (text, count, ok) == ("", 0, True)
-
-
-def test_bocha_item_without_title_or_url_only_snippet(fake_session, monkeypatch):
-    monkeypatch.setattr(ea, "THIRD_SEARCH_API_KEY", "k")
-    results = [{"snippet": "只有摘要"}]
-    (text, count, ok), _ = _bocha(fake_session, [FakeResponse(200, _payload(results))])
-    assert count == 1
-    assert "1. 搜索结果" in text
-    assert "   摘要：只有摘要" in text
-
-
-def test_bocha_count_clamped(fake_session, monkeypatch):
-    monkeypatch.setattr(ea, "THIRD_SEARCH_API_KEY", "k")
-    _, session = _bocha(fake_session, [FakeResponse(200, _payload([]))], count=999)
-    assert session.requests[0]["json"]["count"] == 50
-
-    _, session = _bocha(fake_session, [FakeResponse(200, _payload([]))], count=0)
-    assert session.requests[0]["json"]["count"] == 1
-
-    _, session = _bocha(fake_session, [FakeResponse(200, _payload([]))], count="25")
-    assert session.requests[0]["json"]["count"] == 25
-
-
-def test_bocha_summary_non_bool_defaults_true(fake_session, monkeypatch):
-    monkeypatch.setattr(ea, "THIRD_SEARCH_API_KEY", "k")
-    _, session = _bocha(fake_session, [FakeResponse(200, _payload([]))], summary="yes")
-    assert session.requests[0]["json"]["summary"] is True
-
-
-def test_bocha_include_exclude_only_when_set(fake_session, monkeypatch):
-    monkeypatch.setattr(ea, "THIRD_SEARCH_API_KEY", "k")
-    _, session = _bocha(fake_session, [FakeResponse(200, _payload([]))])
-    body = session.requests[0]["json"]
-    assert "include" not in body and "exclude" not in body
-
-    _, session = _bocha(fake_session, [FakeResponse(200, _payload([]))],
-                        include="qq.com", exclude="weibo.com")
-    body = session.requests[0]["json"]
-    assert body["include"] == "qq.com"
-    assert body["exclude"] == "weibo.com"
-
-
-def test_bocha_timeout(fake_session, monkeypatch):
-    monkeypatch.setattr(ea, "THIRD_SEARCH_API_KEY", "k")
-    (text, count, ok), _ = _bocha(fake_session, [asyncio.TimeoutError()])
-    assert (text, count, ok) == ("", 0, False)
-
-
-def test_bocha_generic_exception(fake_session, monkeypatch):
-    monkeypatch.setattr(ea, "THIRD_SEARCH_API_KEY", "k")
-    (text, count, ok), _ = _bocha(fake_session, [RuntimeError("network")])
-    assert (text, count, ok) == ("", 0, False)
-
-
-# --------------------------------------------------------------------------
-# _bocha_from_tool_input
-# --------------------------------------------------------------------------
-def test_tool_input_valid_passthrough(monkeypatch):
-    async def fake_bocha(*args, **kwargs):
-        assert kwargs["count"] == 10
-        return ("RESULT", 3, True)
-
-    monkeypatch.setattr(ea, "bocha_search", fake_bocha)
-    text, count = run(ea._bocha_from_tool_input({"query": " q ", "count": 10}))
-    assert (text, count) == ("RESULT", 3)
+    session = fake_session([FakeResponse(200, _bocha_payload([]))])
+    run(ea.BochaSearchProvider.search(BOCHA_CFG, "q", include="qq.com", exclude="weibo.com"))
+    assert session.requests[0]["json"]["include"] == "qq.com"
+    assert session.requests[0]["json"]["exclude"] == "weibo.com"
 
 
 @pytest.mark.parametrize(
     "args",
-    [
-        {},
-        {"query": ""},
-        {"query": "   "},
-        {"query": 5},
-        {"query": "q", "include": 5},
-        {"query": "q", "exclude": 5},
-    ],
+    [{}, {"query": ""}, {"query": "   "}, {"query": 5}, {"query": "q", "include": 5}, {"query": "q", "exclude": 5}],
 )
-def test_tool_input_bad_types(args):
-    text, count = run(ea._bocha_from_tool_input(args))
-    assert count == 0
-    assert "参数格式错误" in text
+def test_bocha_tool_call_bad_types(args):
+    text, count = run(ea.BochaSearchProvider.run_tool_call(args, BOCHA_CFG))
+    assert count == 0 and "参数格式错误" in text
 
 
-def test_tool_input_bad_freshness():
-    text, count = run(ea._bocha_from_tool_input({"query": "q", "freshness": "nope"}))
-    assert count == 0
-    assert "freshness 参数无效" in text
+def test_bocha_tool_call_bad_freshness_and_empty_states(fake_session):
+    text, count = run(ea.BochaSearchProvider.run_tool_call({"query": "q", "freshness": "nope"}, BOCHA_CFG))
+    assert count == 0 and "freshness 参数无效" in text
+
+    fake_session([FakeResponse(200, _bocha_payload([]))])
+    assert run(ea.BochaSearchProvider.run_tool_call({"query": "q"}, BOCHA_CFG)) == ("搜索无结果", 0)
+
+    fake_session([FakeResponse(500, text="err")])
+    assert run(ea.BochaSearchProvider.run_tool_call({"query": "q"}, BOCHA_CFG)) == ("搜索失败", 0)
 
 
-def test_tool_input_search_no_result(monkeypatch):
-    async def fake_bocha(*args, **kwargs):
-        return ("", 0, True)
-
-    monkeypatch.setattr(ea, "bocha_search", fake_bocha)
-    assert run(ea._bocha_from_tool_input({"query": "q"})) == ("搜索无结果", 0)
-
-
-def test_tool_input_search_failed(monkeypatch):
-    async def fake_bocha(*args, **kwargs):
-        return ("", 0, False)
-
-    monkeypatch.setattr(ea, "bocha_search", fake_bocha)
-    assert run(ea._bocha_from_tool_input({"query": "q"})) == ("搜索失败", 0)
+# --------------------------------------------------------------------------
+# DeepSeekSearchProvider.search & run_tool_call
+# --------------------------------------------------------------------------
+def test_deepseek_early_rejects():
+    assert run(ea.DeepSeekSearchProvider.search({"api_key": ""}, "q")) == ("", 0, False)
+    assert run(ea.DeepSeekSearchProvider.search(DEEPSEEK_CFG, "")) == ("", 0, False)
+    assert run(ea.DeepSeekSearchProvider.search(DEEPSEEK_CFG, "x" * 129)) == ("", 0, False)
 
 
-@pytest.mark.parametrize(
-    "value",
-    ["2026-02-30..2026-03-01", "2026-01-01..2026-02-30", "9999-99-99..9999-99-99"],
-)
-def test_freshness_range_with_invalid_date(value):
-    assert ea._is_valid_search_freshness(value) is False
+def test_deepseek_formats_results_with_summary_and_content(fake_session):
+    cfg = dict(DEEPSEEK_CFG, localization="北京")
+    payload = {
+        "results": [
+            {
+                "title": "DS V4 发布",
+                "url": "https://deepseek.com/v4",
+                "snippet": "简短摘要",
+                "summary": "详细概要内容",
+                "content": "完整正文内容",
+                "rerank_score": 2.8,
+            },
+            "not-a-dict",
+            {"title": "无正文", "url": "https://a", "snippet": "摘要", "summary": "摘要", "content": ""},
+        ]
+    }
+    session = fake_session([FakeResponse(200, payload)])
+    text, count, ok = run(ea.DeepSeekSearchProvider.search(
+        cfg, "DeepSeek V4", count=5, ori_question="V4 什么时候发布的" * 20, need_content=True
+    ))
+    assert ok is True and count == 2
+    assert "1. 标题：DS V4 发布" in text
+    assert "   全文概要：详细概要内容" in text
+    assert "   网页正文：完整正文内容" in text
+
+    req = session.requests[0]
+    assert req["url"] == "https://api.deepseek.com/v1/tools/search"
+    assert req["headers"]["Authorization"] == "Bearer dk"
+    assert req["json"]["count"] == 5
+    assert req["json"]["need_content"] is True
+    assert req["json"]["localization"] == "北京"
+    assert len(req["json"]["ori_question"]) == 128
+
+
+def test_deepseek_empty_and_error_responses(fake_session):
+    fake_session([FakeResponse(200, {"results": []})])
+    assert run(ea.DeepSeekSearchProvider.search(DEEPSEEK_CFG, "q")) == ("", 0, True)
+
+    fake_session([FakeResponse(200, {"results": "not-a-list"})])
+    assert run(ea.DeepSeekSearchProvider.search(DEEPSEEK_CFG, "q")) == ("", 0, False)
+
+    fake_session([FakeResponse(500, text="down")])
+    assert run(ea.DeepSeekSearchProvider.search(DEEPSEEK_CFG, "q")) == ("", 0, False)
+
+
+def test_deepseek_tool_call_validation_and_dispatch(fake_session, monkeypatch):
+    text, count = run(ea.DeepSeekSearchProvider.run_tool_call({}, DEEPSEEK_CFG))
+    assert count == 0 and "参数格式错误" in text
+
+    text, count = run(ea.DeepSeekSearchProvider.run_tool_call({"query": "a" * 129}, DEEPSEEK_CFG))
+    assert count == 0 and "128" in text
+
+    text, count = run(ea.DeepSeekSearchProvider.run_tool_call({"query": "q", "ori_question": 123}, DEEPSEEK_CFG))
+    assert count == 0 and "ori_question" in text
+
+    # 通过统一分发入口命中 DeepSeekSearchProvider
+    monkeypatch.setattr(ea, "ENABLE_THIRD_SEARCH", True)
+    monkeypatch.setattr(ea, "THIRD_SEARCH_PROVIDER", "deepseek")
+    monkeypatch.setattr(ea, "THIRD_SEARCH_CONFIGS", {"deepseek": DEEPSEEK_CFG})
+    monkeypatch.setattr(ea, "MAX_SEARCH_ROUNDS", 3)
+    fake_session([FakeResponse(200, {"results": [{"title": "命中", "url": "https://x", "snippet": "s"}]})])
+    text, count = run(ea._dispatch_web_search({"query": "测试"}))
+    assert count == 1 and "命中" in text
+
+    # 未启用时分发返回提示且不发请求
+    monkeypatch.setattr(ea, "ENABLE_THIRD_SEARCH", False)
+    text, count = run(ea._dispatch_web_search({"query": "测试"}))
+    assert count == 0 and "未配置" in text
+
+
+def test_build_search_tool_spec_adapts_provider_and_protocol(monkeypatch):
+    monkeypatch.setattr(ea, "ENABLE_THIRD_SEARCH", False)
+    monkeypatch.setattr(ea, "THIRD_SEARCH_PROVIDER", "deepseek")
+    monkeypatch.setattr(ea, "THIRD_SEARCH_CONFIGS", {"deepseek": DEEPSEEK_CFG})
+    openai_spec = ea._build_search_tool_spec("openai")
+    anth_spec = ea._build_search_tool_spec("anthropic")
+    gem_spec = ea._build_search_tool_spec("gemini")
+    assert openai_spec["function"]["name"] == "web_search"
+    assert "ori_question" in anth_spec["input_schema"]["properties"]
+    assert "need_content" in gem_spec["functionDeclarations"][0]["parameters"]["properties"]

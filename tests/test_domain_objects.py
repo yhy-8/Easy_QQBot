@@ -88,19 +88,22 @@ def test_information_label():
 
 
 @pytest.mark.parametrize(
-    "search,enabled,key,rounds,expected",
+    "search,enabled,provider,key,rounds,expected",
     [
-        (False, True, "key", 3, True),
-        (True, True, "key", 3, False),     # 原生搜索优先
-        (False, False, "key", 3, False),   # 总开关关闭
-        (False, True, "", 3, False),       # 无 Key
-        (False, True, "key", 0, False),    # 轮数为 0
-        (False, True, "key", -1, False),   # 轮数为负
+        (False, True, "bocha", "key", 3, True),
+        (False, True, "deepseek", "key", 3, True),
+        (True, True, "bocha", "key", 3, False),       # 原生搜索优先
+        (False, False, "bocha", "key", 3, False),     # 总开关关闭
+        (False, True, "bocha", "", 3, False),         # 无 Key
+        (False, True, "unknown", "key", 3, False),    # 未注册的搜索提供方
+        (False, True, "bocha", "key", 0, False),      # 轮数为 0
+        (False, True, "bocha", "key", -1, False),     # 轮数为负
     ],
 )
-def test_use_third_search_conditions(monkeypatch, search, enabled, key, rounds, expected):
+def test_use_third_search_conditions(monkeypatch, search, enabled, provider, key, rounds, expected):
     monkeypatch.setattr(ea, "ENABLE_THIRD_SEARCH", enabled)
-    monkeypatch.setattr(ea, "THIRD_SEARCH_API_KEY", key)
+    monkeypatch.setattr(ea, "THIRD_SEARCH_PROVIDER", provider)
+    monkeypatch.setattr(ea, "THIRD_SEARCH_CONFIGS", {provider: {"api_key": key}})
     monkeypatch.setattr(ea, "MAX_SEARCH_ROUNDS", rounds)
     assert _selection(search=search).use_third_search is expected
 

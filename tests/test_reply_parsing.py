@@ -1,10 +1,21 @@
-"""API 回包解析：正文提取、原生搜索统计、Anthropic/Gemini 回复解析。"""
+"""协议回包解析：正文提取、原生搜索统计、Anthropic/Gemini 回复解析与三协议 Token 统计。"""
 
 from __future__ import annotations
 
 import pytest
 
 import easy_ai as ea
+
+
+def _sel(api_type="openai", search=False):
+    return ea.ModelSelection(
+        mode="casual",
+        prefix_to_remove="",
+        config={
+            "api_key": "k", "api_url": "https://host", "name": "m",
+            "api_type": api_type, "model_id": "mid", "vision": False, "search": search,
+        },
+    )
 
 
 # --------------------------------------------------------------------------
@@ -23,8 +34,10 @@ def test_get_openai_message_ok():
     assert ea._get_openai_message({"choices": [{"message": {"content": "hi"}}]}) == {"content": "hi"}
 
 
-@pytest.mark.parametrize("data", [None, [], "x", {}, {"candidates": []}, {"candidates": [None]},
-                                  {"candidates": [{"content": "bad"}]}])
+@pytest.mark.parametrize(
+    "data",
+    [None, [], "x", {}, {"candidates": []}, {"candidates": [None]}, {"candidates": [{"content": "bad"}]}],
+)
 def test_get_gemini_content_malformed(data):
     assert ea._get_gemini_content(data) == {}
 
@@ -35,19 +48,19 @@ def test_get_gemini_content_ok():
 
 
 # --------------------------------------------------------------------------
-# _extract_api_reply_text
+# Protocol.extract_text
 # --------------------------------------------------------------------------
 def test_extract_openai_ok():
-    assert ea._extract_api_reply_text({"choices": [{"message": {"content": "  hello  "}}]}, "openai") == "hello"
+    assert ea.OpenAIProtocol.extract_text({"choices": [{"message": {"content": "  hello  "}}]}) == "hello"
 
 
 @pytest.mark.parametrize("content", [None, 123, "", "   "])
 def test_extract_openai_non_string(content):
-    assert ea._extract_api_reply_text({"choices": [{"message": {"content": content}}]}, "openai") == ""
+    assert ea.OpenAIProtocol.extract_text({"choices": [{"message": {"content": content}}]}) == ""
 
 
 def test_extract_openai_malformed():
-    assert ea._extract_api_reply_text("not-a-dict", "openai") == ""
+    assert ea.OpenAIProtocol.extract_text("not-a-dict") == ""
 
 
 def test_extract_anthropic_joins_text_blocks_and_skips_thinking():
@@ -60,19 +73,15 @@ def test_extract_anthropic_joins_text_blocks_and_skips_thinking():
             {"type": "tool_use", "name": "web_search"},
         ]
     }
-    assert ea._extract_api_reply_text(data, "anthropic") == "answer done"
+    assert ea.AnthropicProtocol.extract_text(data) == "answer done"
 
 
 @pytest.mark.parametrize(
     "data",
-    [
-        {},
-        {"content": "not-a-list"},
-        {"content": [None, {"type": "text", "text": 5}]},
-    ],
+    ["not-a-dict", {}, {"content": "not-a-list"}, {"content": [None, {"type": "text", "text": 5}]}],
 )
 def test_extract_anthropic_malformed(data):
-    assert ea._extract_api_reply_text(data, "anthropic") == ""
+    assert ea.AnthropicProtocol.extract_text(data) == ""
 
 
 def test_extract_gemini_skips_thought_and_takes_last_text():
@@ -82,26 +91,24 @@ def test_extract_gemini_skips_thought_and_takes_last_text():
         {"text": ""},
         {"text": "final"},
     ]}}]}
-    assert ea._extract_api_reply_text(data, "gemini") == "final"
+    assert ea.GeminiProtocol.extract_text(data) == "final"
 
 
 def test_extract_gemini_skips_blank_parts():
-    # 逆序扫描时，strip 后为空的段应继续向前找，而不是提前返回空串
     data = {"candidates": [{"content": {"parts": [
         {"text": "正文"},
         {"text": "   "},
     ]}}]}
-    assert ea._extract_api_reply_text(data, "gemini") == "正文"
+    assert ea.GeminiProtocol.extract_text(data) == "正文"
 
 
-@pytest.mark.parametrize("data", [{}, {"candidates": []}, {"candidates": [{"content": {"parts": "x"}}]},
-                                  {"candidates": [{"content": {"parts": [{"text": 5}]}}]}])
+@pytest.mark.parametrize(
+    "data",
+    [{}, {"candidates": []}, {"candidates": [{"content": {"parts": "x"}}]},
+     {"candidates": [{"content": {"parts": [{"text": 5}]}}]}],
+)
 def test_extract_gemini_malformed(data):
-    assert ea._extract_api_reply_text(data, "gemini") == ""
-
-
-def test_extract_unknown_api_type_returns_empty():
-    assert ea._extract_api_reply_text({"whatever": 1}, "unknown") == ""
+    assert ea.GeminiProtocol.extract_text(data) == ""
 
 
 # --------------------------------------------------------------------------
@@ -132,12 +139,10 @@ def test_native_search_server_side_tool_usage():
         }
     }
     reply = ea._parse_openai_native_search_response(data, "x", "generic_search")
-    assert reply.search.count == 3  # 只统计键名含 SEARCH 的整数
+    assert reply.search.count == 3
 
 
 def test_native_search_server_side_zero_falls_back_to_total():
-    # server_side_tool_usage 存在但无 SEARCH 键（count==0）时不应提前返回，
-    # 而应继续走 num_sources_used 兜底
     data = {"usage": {
         "server_side_tool_usage": {"OTHER": 5},
         "num_sources_used": 4,
@@ -148,156 +153,110 @@ def test_native_search_server_side_zero_falls_back_to_total():
 
 
 def test_native_search_num_sources_used_fallback():
-    data = {"usage": {"num_server_side_tools_used": 4}}
-    reply = ea._parse_openai_native_search_response(data, "x", "generic_search")
-    assert reply.search.count == 4
-
-    data = {"num_sources_used": 1}
-    reply = ea._parse_openai_native_search_response(data, "x", "generic_search")
-    assert reply.search.count == 1
+    assert ea._parse_openai_native_search_response(
+        {"usage": {"num_server_side_tools_used": 4}}, "x", "generic_search").search.count == 4
+    assert ea._parse_openai_native_search_response(
+        {"num_sources_used": 1}, "x", "generic_search").search.count == 1
 
 
 def test_native_search_citations_and_sources():
-    data = {"citations": ["a", "b"]}
-    reply = ea._parse_openai_native_search_response(data, "x", "generic_search")
-    assert reply.search.count == 2
-
-    data = {"sources": ["a"]}
-    reply = ea._parse_openai_native_search_response(data, "x", "generic_search")
-    assert reply.search.count == 1
+    assert ea._parse_openai_native_search_response(
+        {"citations": ["a", "b"]}, "x", "generic_search").search.count == 2
+    assert ea._parse_openai_native_search_response(
+        {"sources": ["a"]}, "x", "generic_search").search.count == 1
 
 
-def test_native_search_no_evidence_is_hidden():
-    reply = ea._parse_openai_native_search_response({"usage": {}}, "x", "generic_search")
-    assert reply.search.performed is None
-    assert reply.search.prefix_value() is None
-
-
-def test_native_search_non_dict_data():
-    reply = ea._parse_openai_native_search_response([], "x", "generic_search")
-    assert reply.search.performed is None
+def test_native_search_no_evidence_and_non_dict():
+    assert ea._parse_openai_native_search_response({"usage": {}}, "x", "generic_search").search.performed is None
+    assert ea._parse_openai_native_search_response([], "x", "generic_search").search.performed is None
+    assert ea._parse_openai_native_search_response({"usage": "bad"}, "x", "generic_search").search.performed is None
 
 
 # --------------------------------------------------------------------------
-# parse_anthropic_reply
+# AnthropicProtocol.parse_reply / GeminiProtocol.parse_reply
 # --------------------------------------------------------------------------
-def test_parse_anthropic_reply_with_search():
+def test_anthropic_parse_reply():
     data = {
         "content": [{"type": "text", "text": "answer"}],
-        "usage": {"server_tool_use": {"web_search_requests": 5}},
+        "usage": {"input_tokens": 100, "cache_read_input_tokens": 400, "output_tokens": 50,
+                  "server_tool_use": {"web_search_requests": 5}},
     }
-    reply = ea.ChatService.parse_anthropic_reply(data, True)
+    reply = ea.AnthropicProtocol.parse_reply(data, _sel("anthropic", search=True))
     assert reply.text == "answer"
-    assert reply.search.count == 5
     assert reply.search.prefix_value() == "5"
+    assert reply.usage == ea.TokenUsage(100, 400, 50)
+
+    # 未搜索 / 0 次 / 关搜索均隐藏搜索字段
+    assert ea.AnthropicProtocol.parse_reply(
+        {"content": [{"type": "text", "text": "a"}], "usage": {}},
+        _sel("anthropic", search=True)).search.prefix_value() is None
+    assert ea.AnthropicProtocol.parse_reply(
+        {"content": [{"type": "text", "text": "a"}], "usage": {"server_tool_use": {"web_search_requests": 0}}},
+        _sel("anthropic", search=True)).search.prefix_value() is None
+    assert ea.AnthropicProtocol.parse_reply(data, _sel("anthropic", search=False)).search.prefix_value() is None
 
 
-def test_parse_anthropic_reply_search_not_used_is_hidden():
-    data = {"content": [{"type": "text", "text": "answer"}], "usage": {}}
-    reply = ea.ChatService.parse_anthropic_reply(data, True)
-    assert reply.search.prefix_value() is None
-
-
-def test_parse_anthropic_reply_zero_requests_is_hidden():
-    data = {"content": [{"type": "text", "text": "a"}],
-            "usage": {"server_tool_use": {"web_search_requests": 0}}}
-    assert ea.ChatService.parse_anthropic_reply(data, True).search.prefix_value() is None
-
-
-def test_parse_anthropic_reply_search_disabled():
-    data = {"content": [{"type": "text", "text": "a"}],
-            "usage": {"server_tool_use": {"web_search_requests": 9}}}
-    assert ea.ChatService.parse_anthropic_reply(data, False).search.prefix_value() is None
-
-
-# --------------------------------------------------------------------------
-# parse_gemini_reply
-# --------------------------------------------------------------------------
-def test_parse_gemini_reply_web_search_queries():
+def test_gemini_parse_reply():
     data = {"candidates": [{"content": {"parts": [{"text": "a"}]},
                             "groundingMetadata": {"webSearchQueries": ["q1", "q2"]}}]}
-    reply = ea.ChatService.parse_gemini_reply(data, True)
+    reply = ea.GeminiProtocol.parse_reply(data, _sel("gemini", search=True))
     assert reply.text == "a"
     assert reply.search.count == 2
 
+    chunks_data = {"candidates": [{"content": {"parts": [{"text": "a"}]},
+                                   "groundingMetadata": {"groundingChunks": [
+                                       {"web": {}}, {"web": {}}, {"other": 1}]}}]}
+    assert ea.GeminiProtocol.parse_reply(chunks_data, _sel("gemini", search=True)).search.prefix_value() == "2"
 
-def test_parse_gemini_reply_grounding_chunks_fallback():
-    data = {"candidates": [{"content": {"parts": [{"text": "a"}]},
-                            "groundingMetadata": {"groundingChunks": [
-                                {"web": {}}, {"web": {}}, {"other": 1},
-                            ]}}]}
-    reply = ea.ChatService.parse_gemini_reply(data, True)
-    assert reply.search.count == 2
-    assert reply.search.prefix_value() == "2"
-
-
-def test_parse_gemini_reply_empty_grounding_chunks_hides_search():
-    data = {"candidates": [{"content": {"parts": [{"text": "a"}]},
-                            "groundingMetadata": {"groundingChunks": [{"other": 1}]}}]}
-    assert ea.ChatService.parse_gemini_reply(data, True).search.prefix_value() is None
-
-
-def test_parse_gemini_reply_no_grounding_hides_search():
-    data = {"candidates": [{"content": {"parts": [{"text": "a"}]}}]}
-    assert ea.ChatService.parse_gemini_reply(data, True).search.prefix_value() is None
-
-
-def test_parse_gemini_reply_search_disabled():
-    data = {"candidates": [{"content": {"parts": [{"text": "a"}]},
-                            "groundingMetadata": {"webSearchQueries": ["q"]}}]}
-    assert ea.ChatService.parse_gemini_reply(data, False).search.prefix_value() is None
-
-
-def test_native_search_non_dict_container_is_skipped():
-    reply = ea._parse_openai_native_search_response({"usage": "bad"}, "x", "generic_search")
-    assert reply.search.performed is None
+    assert ea.GeminiProtocol.parse_reply(
+        {"candidates": [{"content": {"parts": [{"text": "a"}]},
+                         "groundingMetadata": {"groundingChunks": [{"other": 1}]}}]},
+        _sel("gemini", search=True)).search.prefix_value() is None
+    assert ea.GeminiProtocol.parse_reply(
+        {"candidates": [{"content": {"parts": [{"text": "a"}]}}]},
+        _sel("gemini", search=True)).search.prefix_value() is None
+    assert ea.GeminiProtocol.parse_reply(data, _sel("gemini", search=False)).search.prefix_value() is None
 
 
 # --------------------------------------------------------------------------
-# _extract_token_usage
+# Protocol.extract_usage
 # --------------------------------------------------------------------------
-def test_extract_token_usage_openai_standard():
-    data = {
+def test_extract_usage_openai_standard_and_deepseek():
+    assert ea.OpenAIProtocol.extract_usage({
         "usage": {
             "prompt_tokens": 1000,
             "prompt_tokens_details": {"cached_tokens": 800},
             "completion_tokens": 120,
         }
-    }
-    assert ea._extract_token_usage(data, "openai") == ea.TokenUsage(200, 800, 120)
+    }) == ea.TokenUsage(200, 800, 120)
 
-
-def test_extract_token_usage_openai_deepseek_fields():
-    data = {
+    assert ea.OpenAIProtocol.extract_usage({
         "usage": {
             "prompt_tokens": 1000,
             "prompt_cache_hit_tokens": 750,
             "prompt_cache_miss_tokens": 250,
             "completion_tokens": 90,
         }
-    }
-    assert ea._extract_token_usage(data, "openai") == ea.TokenUsage(250, 750, 90)
+    }) == ea.TokenUsage(250, 750, 90)
+
+    assert ea.OpenAIProtocol.extract_usage({
+        "usage": {"prompt_tokens": 300, "completion_tokens": 50}
+    }) == ea.TokenUsage(300, 0, 50)
 
 
-def test_extract_token_usage_openai_without_cache_details():
-    data = {"usage": {"prompt_tokens": 300, "completion_tokens": 50}}
-    assert ea._extract_token_usage(data, "openai") == ea.TokenUsage(300, 0, 50)
-
-
-def test_extract_token_usage_anthropic():
-    data = {
+def test_extract_usage_anthropic():
+    assert ea.AnthropicProtocol.extract_usage({
         "usage": {
             "input_tokens": 200,
             "cache_creation_input_tokens": 50,
             "cache_read_input_tokens": 800,
             "output_tokens": 150,
         }
-    }
-    assert ea._extract_token_usage(data, "anthropic") == ea.TokenUsage(250, 800, 150)
+    }) == ea.TokenUsage(250, 800, 150)
 
 
-def test_extract_token_usage_gemini_with_thoughts_and_tool_prompt():
-    data = {
+def test_extract_usage_gemini_with_thoughts_and_tool_prompt():
+    assert ea.GeminiProtocol.extract_usage({
         "usageMetadata": {
             "promptTokenCount": 1000,
             "cachedContentTokenCount": 600,
@@ -305,21 +264,21 @@ def test_extract_token_usage_gemini_with_thoughts_and_tool_prompt():
             "candidatesTokenCount": 80,
             "thoughtsTokenCount": 140,
         }
-    }
-    assert ea._extract_token_usage(data, "gemini") == ea.TokenUsage(648, 600, 220)
+    }) == ea.TokenUsage(648, 600, 220)
 
 
 @pytest.mark.parametrize(
-    "data,api_type",
+    "protocol,data",
     [
-        ("bad", "openai"),
-        ({}, "openai"),
-        ({"usage": "bad"}, "openai"),
-        ({"usage": "bad"}, "anthropic"),
-        ({"usageMetadata": "bad"}, "gemini"),
-        ({"usage": {"prompt_tokens": True, "completion_tokens": -5}}, "openai"),
-        ({"usage": {"input_tokens": 10}}, "unknown"),
+        (ea.OpenAIProtocol, "bad"),
+        (ea.OpenAIProtocol, {}),
+        (ea.OpenAIProtocol, {"usage": "bad"}),
+        (ea.OpenAIProtocol, {"usage": {"prompt_tokens": True, "completion_tokens": -5}}),
+        (ea.AnthropicProtocol, "bad"),
+        (ea.AnthropicProtocol, {"usage": "bad"}),
+        (ea.GeminiProtocol, "bad"),
+        (ea.GeminiProtocol, {"usageMetadata": "bad"}),
     ],
 )
-def test_extract_token_usage_malformed_and_invalid_values(data, api_type):
-    assert ea._extract_token_usage(data, api_type) == ea.TokenUsage(0, 0, 0)
+def test_extract_usage_malformed_and_invalid(protocol, data):
+    assert protocol.extract_usage(data) == ea.TokenUsage(0, 0, 0)

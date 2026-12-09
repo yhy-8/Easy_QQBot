@@ -6,7 +6,7 @@
 - 一个 nonebot 插件，简单接入 AI 的 QQBot
 - 具备简单的模型可选能力
 - 具备一定的图片识别能力（需要模型支持）
-- 具备联网搜索能力（支持模型原生搜索 + 第三方博查API搜索）
+- 具备联网搜索能力（支持模型原生搜索 + 可插拔第三方搜索：博查 AI / DeepSeek Search API）
 - 依据对话频率和当前消息，由 AI 动态决定读取历史记录条数
 - 自动统计每次回复的 Token 消耗（未缓存输入 / 缓存命中 / 输出）与耗时，存入同一 SQLite 数据库
 
@@ -171,12 +171,26 @@ CONTEXT_CACHE_WINDOW = 3600        # 会话延续窗口（秒）：该时长内�
 IMAGE_BASE_DIR = ""                # 图片缓存目录。同机部署留空；跨Docker填挂载路径
 DEFAULT_MODE = "casual"            # 无前缀默认模式："serious"(严肃) 或 "casual"(随性)
 
-# ===== 第三方搜索（博查AI）=====
-THIRD_SEARCH_API_KEY = ""                                    # 博查AI API Key (https://open.bocha.cn)
-THIRD_SEARCH_API_URL = "https://api.bocha.cn/v1/web-search"  # 博查AI搜索端点
-MAX_SEARCH_ROUNDS = 3                                        # 最大搜索轮数；小于等于0时不提供第三方搜索工具
-THIRD_SEARCH_TIMEOUT = 30                                   # 第三方搜索请求超时（秒）
-ENABLE_THIRD_SEARCH = False                                 # 第三方搜索总开关，仅当模型无原生搜索时生效
+# ===== 第三方搜索配置 =====
+ENABLE_THIRD_SEARCH = False          # 第三方搜索总开关，仅当模型无原生搜索时生效
+THIRD_SEARCH_PROVIDER = "bocha"      # 当前启用的第三方搜索服务："bocha" 或 "deepseek"
+THIRD_SEARCH_TIMEOUT = 30            # 第三方搜索请求超时时间（秒）
+MAX_SEARCH_ROUNDS = 3                # 最大搜索轮数；小于等于0时不提供第三方搜索工具
+THIRD_SEARCH_CONFIGS = {
+    "bocha": {                       # 博查 AI (https://open.bocha.cn)
+        "api_key": "",
+        "api_url": "https://api.bocha.cn/v1/web-search",
+        "default_count": 25,
+        "default_summary": True,
+    },
+    "deepseek": {                    # DeepSeek 官方 Search API
+        "api_key": "",
+        "api_url": "https://api.deepseek.com/v1/tools/search",
+        "default_count": 10,
+        "default_need_content": False,
+        "localization": "",
+    },
+}
 
 # ===== 模型配置 =====
 MODELS_CONFIG = {
@@ -207,16 +221,16 @@ MODELS_CONFIG = {
 | `SEND_RETRY_TIMEOUT` | 单条消息发送总超时秒数：期间重试，超时判定失败（如敏感词被拦截） |
 | `SEND_RETRY_INTERVAL` | 发送失败后的重试间隔秒数：须小于 `SEND_RETRY_TIMEOUT`，否则窗口内只会尝试一次 |
 | `CONTEXT_CACHE_WINDOW` | 会话延续窗口秒数：该时长内存在 bot 对话则延续会话并增量追加，不重新决策 |
-| `THIRD_SEARCH_TIMEOUT` | 第三方搜索超时秒数|
+| `ENABLE_THIRD_SEARCH` | 第三方搜索总开关。仅模型 `search: false` 时生效，需同时在 `THIRD_SEARCH_CONFIGS` 中为当前服务填好 `api_key` |
+| `THIRD_SEARCH_PROVIDER` | 当前启用的第三方搜索服务标识（如 `"bocha"`、`"deepseek"`） |
+| `THIRD_SEARCH_CONFIGS` | 各第三方搜索服务的独立配置字典（含各自密钥、端点与默认参数，如博查的 `default_summary`、DeepSeek 的 `default_need_content` / `localization`） |
+| `THIRD_SEARCH_TIMEOUT` | 第三方搜索超时秒数 |
+| `MAX_SEARCH_ROUNDS` | 最大搜索轮数。AI 每轮可并行发起一次或多次搜索，轮次用尽后强制文本回复；小于等于 0 时不提供第三方搜索工具 |
 | `IMAGE_BASE_DIR` | 图片路径：同机留空；跨Docker填容器内挂载的绝对路径 |
 | `DEFAULT_MODE` | 无 /A /a 前缀时的默认模式 |
-| `THIRD_SEARCH_API_KEY` | 博查AI密钥，留空则不启用第三方搜索 |
-| `THIRD_SEARCH_API_URL` | 博查AI搜索端点 |
-| `MAX_SEARCH_ROUNDS` | 最大搜索轮数。AI 每轮可自行决定发起一次或多次搜索，轮次用尽后强制文本回复；小于等于 0 时不提供第三方搜索工具 |
 | `MODELS_CONFIG.*.api_type` | `"openai"` 兼容绝大多数国产模型和中转站；`"anthropic"` 用于 Anthropic 兼容端点（DeepSeek 官方联网搜索走这里）；`"gemini"` 用于 Google Gemini |
 | `MODELS_CONFIG.*.vision` | 开启后图片消息会转为 base64 传给模型 |
-| `MODELS_CONFIG.*.search` | 模型自带搜索 → 传原生搜索参数；不勾选 + 开启 `ENABLE_THIRD_SEARCH` → 走博查兜底 |
-| `ENABLE_THIRD_SEARCH` | 第三方搜索总开关。仅模型 `search: false` 时生效，开启后注册搜索工具让AI自行决定搜索词。需同时填写 `THIRD_SEARCH_API_KEY` |
+| `MODELS_CONFIG.*.search` | 模型自带搜索 → 传原生搜索参数；关闭且开启 `ENABLE_THIRD_SEARCH` → 走当前第三方搜索服务兜底 |
 
 等待nonebot和napcat通信成功后，at对应qq即可触发ai回复。
 

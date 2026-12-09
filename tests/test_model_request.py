@@ -25,9 +25,15 @@ def _visual(mime="image/png", data="QUJD"):
     return ea.ResolvedVisual(placeholder="[图片]", mime_type=mime, base64_data=data)
 
 
-def _enable_third(monkeypatch):
+def _enable_third(monkeypatch, provider="bocha"):
     monkeypatch.setattr(ea, "ENABLE_THIRD_SEARCH", True)
-    monkeypatch.setattr(ea, "THIRD_SEARCH_API_KEY", "bocha-key")
+    monkeypatch.setattr(ea, "THIRD_SEARCH_PROVIDER", provider)
+    monkeypatch.setattr(ea, "THIRD_SEARCH_CONFIGS", {
+        "bocha": {"api_key": "bocha-key", "api_url": "https://api.bocha.cn/v1/web-search",
+                  "default_count": 25, "default_summary": True},
+        "deepseek": {"api_key": "ds-key", "api_url": "https://api.deepseek.com/v1/tools/search",
+                     "default_count": 10, "default_need_content": False, "localization": ""},
+    })
     monkeypatch.setattr(ea, "MAX_SEARCH_ROUNDS", 3)
 
 
@@ -95,12 +101,19 @@ def test_openai_native_search_registers_adapter():
     assert "tools" in request.payload
 
 
-def test_openai_third_search_tool(monkeypatch):
-    _enable_third(monkeypatch)
+def test_openai_third_search_tool_switches_with_provider(monkeypatch):
+    _enable_third(monkeypatch, provider="bocha")
     request = ea.ChatService.build_model_request(
         _selection(search=False), "SYS", "USER", [])
     assert request.use_third_search is True
-    assert request.payload["tools"] == [ea.THIRD_SEARCH_TOOL]
+    assert request.payload["tools"] == [ea._build_search_tool_spec("openai")]
+    assert "freshness" in request.payload["tools"][0]["function"]["parameters"]["properties"]
+
+    _enable_third(monkeypatch, provider="deepseek")
+    request_ds = ea.ChatService.build_model_request(
+        _selection(search=False), "SYS", "USER", [])
+    props = request_ds.payload["tools"][0]["function"]["parameters"]["properties"]
+    assert "ori_question" in props and "need_content" in props and "freshness" not in props
 
 
 def test_openai_native_takes_priority_over_third(monkeypatch):
@@ -113,7 +126,8 @@ def test_openai_native_takes_priority_over_third(monkeypatch):
 
 def test_openai_no_key_disables_third_search(monkeypatch):
     monkeypatch.setattr(ea, "ENABLE_THIRD_SEARCH", True)
-    monkeypatch.setattr(ea, "THIRD_SEARCH_API_KEY", "")
+    monkeypatch.setattr(ea, "THIRD_SEARCH_PROVIDER", "bocha")
+    monkeypatch.setattr(ea, "THIRD_SEARCH_CONFIGS", {"bocha": {"api_key": ""}})
     request = ea.ChatService.build_model_request(
         _selection(search=False), "SYS", "USER", [])
     assert request.use_third_search is False
@@ -147,7 +161,7 @@ def test_anthropic_third_search_tool(monkeypatch):
     request = ea.ChatService.build_model_request(
         _selection("anthropic", search=False), "SYS", "USER", [])
     assert request.use_third_search is True
-    assert request.payload["tools"] == [ea.THIRD_SEARCH_TOOL_ANTHROPIC]
+    assert request.payload["tools"] == [ea._build_search_tool_spec("anthropic")]
 
 
 def test_anthropic_vision_blocks():
@@ -185,7 +199,7 @@ def test_gemini_third_search_tool(monkeypatch):
     request = ea.ChatService.build_model_request(
         _selection("gemini", search=False), "SYS", "USER", [])
     assert request.use_third_search is True
-    assert request.payload["tools"] == [{"functionDeclarations": [ea.THIRD_SEARCH_TOOL_GEMINI]}]
+    assert request.payload["tools"] == [ea._build_search_tool_spec("gemini")]
 
 
 def test_gemini_vision_inline_data():

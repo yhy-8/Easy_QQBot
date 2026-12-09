@@ -29,9 +29,10 @@ def _rowid(message_id):
 # --------------------------------------------------------------------------
 def test_init_db_creates_tables_and_index(temp_db):
     tables = {r[0] for r in run(_fetchall("SELECT name FROM sqlite_master WHERE type='table'"))}
-    assert {"user_info", "user_group_info", f"group_{GROUP}"} <= tables
+    assert {"user_info", "user_group_info", "reply_stats", f"group_{GROUP}"} <= tables
     indexes = {r[0] for r in run(_fetchall("SELECT name FROM sqlite_master WHERE type='index'"))}
     assert f"idx_group_{GROUP}_timestamp" in indexes
+    assert "idx_reply_stats_timestamp" in indexes
 
 
 def test_init_db_is_idempotent(monkeypatch, temp_db):
@@ -83,6 +84,56 @@ def test_insert_swallows_db_errors(monkeypatch, temp_db, logger):
 
     monkeypatch.setattr(aiosqlite, "connect", broken_connect)
     run(ea.insert_message_to_db("m1", GROUP, 100, "u1", "qq", "grp", "hello"))
+    assert logger.contains("exception")
+    monkeypatch.setattr(aiosqlite, "connect", real_connect)
+
+
+# --------------------------------------------------------------------------
+# insert_reply_stats
+# --------------------------------------------------------------------------
+def test_insert_reply_stats_writes_row(temp_db):
+    run(ea.insert_reply_stats(
+        timestamp=1_700_000_000,
+        bot_id="999",
+        group_id=GROUP,
+        user_id="555",
+        trigger_message_id="m1",
+        model_name="ds-v4.1-flash",
+        model_id="deepseek-flash",
+        mode="casual",
+        history_count=50,
+        image_count=1,
+        search_count=2,
+        is_cache_extended=True,
+        usage=ea.TokenUsage(300, 1200, 180),
+        duration_ms=2450,
+    ))
+    rows = run(_fetchall(
+        'SELECT timestamp, bot_id, group_id, user_id, trigger_message_id, '
+        'model_name, model_id, mode, history_count, image_count, search_count, '
+        'is_cache_extended, uncached_input_tokens, cached_input_tokens, '
+        'output_tokens, duration_ms FROM "reply_stats"'
+    ))
+    assert rows == [(
+        1_700_000_000, "999", GROUP, "555", "m1",
+        "ds-v4.1-flash", "deepseek-flash", "casual", 50, 1, 2,
+        1, 300, 1200, 180, 2450,
+    )]
+
+
+def test_insert_reply_stats_skips_non_whitelist_and_swallows_errors(monkeypatch, temp_db, logger):
+    run(ea.insert_reply_stats(
+        100, "999", 99999, "555", "m1", "m", "mid", "casual",
+        0, 0, 0, False, ea.TokenUsage(), 10,
+    ))
+    assert run(_fetchall('SELECT * FROM "reply_stats"')) == []
+
+    real_connect = aiosqlite.connect
+    monkeypatch.setattr(aiosqlite, "connect", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("db down")))
+    run(ea.insert_reply_stats(
+        100, "999", GROUP, "555", "m1", "m", "mid", "casual",
+        0, 0, 0, False, ea.TokenUsage(), 10,
+    ))
     assert logger.contains("exception")
     monkeypatch.setattr(aiosqlite, "connect", real_connect)
 

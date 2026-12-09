@@ -165,6 +165,32 @@ def test_should_extend_conversation_requires_active_and_window():
     assert ea._should_extend_conversation(GROUP) is False
 
 
+def test_session_max_history_triggers_new_conversation(loaders, monkeypatch):
+    monkeypatch.setattr(ea, "SESSION_MAX_HISTORY", 3)
+    loaders["history"] = [_row(1, "a"), _row(2, "b")]
+    _prompts(loaders, message_id="m1")
+    assert ea._group_session[GROUP]["last_extended"] is False
+
+    # 2 + 1 == 3（正好在上限内，继续延续会话）
+    loaders["increments"] = [_row(3, "c")]
+    _, _, rows2 = _prompts(loaders, message_id="m2")
+    assert loaders["dynamic_calls"] == 1
+    assert [r[4] for r in rows2] == [1, 2, 3]
+    assert ea._group_session[GROUP]["last_extended"] is True
+
+    # 3 + 1 == 4 > 3（超过上限，触发新对话重算）
+    loaders["increments"] = [_row(3, "c"), _row(4, "d")]
+    loaders["history"] = [_row(3, "c"), _row(4, "d")]
+    _, _, rows3 = _prompts(loaders, message_id="m3")
+    assert loaders["dynamic_calls"] == 2
+    assert [r[4] for r in rows3] == [3, 4]
+    assert ea._group_session[GROUP]["last_extended"] is False
+
+    # base_rows 本身已超出上限时，_should_extend_conversation 直接返回 False
+    ea._group_session[GROUP]["base_rows"] = [_row(i, str(i)) for i in range(4)]
+    assert ea._should_extend_conversation(GROUP) is False
+
+
 # --------------------------------------------------------------------------
 # 群隔离
 # --------------------------------------------------------------------------
@@ -183,15 +209,27 @@ def test_sessions_are_isolated_per_group(loaders):
 # 提示词内容
 # --------------------------------------------------------------------------
 def test_visual_hint_added_when_supported(loaders):
+    loaders["history"] = [_row(1, "a"), _row(2, "b")]
+    sys_text_only, final_text_only, _ = _prompts(loaders, message_id="m1", selection=_selection(vision=True))
+
     visual = ea.ResolvedVisual(placeholder="[图片]", mime_type="image/png", base64_data="A")
-    system, _, _ = _prompts(loaders, selection=_selection(vision=True), visuals=[visual])
-    assert "用户本次提问附带了视觉内容" in system
+    sys_with_img, final_with_img, _ = _prompts(
+        loaders, message_id="m2", selection=_selection(vision=True), visuals=[visual]
+    )
+    assert "用户本次提问附带了视觉内容" not in sys_with_img
+    assert "用户本次提问附带了视觉内容" in final_with_img
+    # 带图提问不应改动 system_prompt，且历史区块之后才插入视觉提示，保持前缀缓存一致
+    assert sys_with_img == sys_text_only
+    hist_prefix = final_text_only.split("\n------------------------\n", 1)[0]
+    assert final_with_img.startswith(hist_prefix)
+    assert final_with_img.index("------------------------") < final_with_img.index("用户本次提问附带了视觉内容")
 
 
 def test_visual_hint_skipped_when_model_lacks_vision(loaders):
     visual = ea.ResolvedVisual(placeholder="[图片]", mime_type="image/png", base64_data="A")
-    system, _, _ = _prompts(loaders, selection=_selection(vision=False), visuals=[visual])
+    system, final, _ = _prompts(loaders, selection=_selection(vision=False), visuals=[visual])
     assert "用户本次提问附带了视觉内容" not in system
+    assert "用户本次提问附带了视觉内容" not in final
 
 
 def test_bot_identity_uses_group_card(loaders):

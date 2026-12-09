@@ -6,6 +6,7 @@ import asyncio
 import base64
 import json
 import random
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from nonebot import on_message, get_driver, logger
@@ -90,7 +91,7 @@ SERIOUS_SYSTEM_PROMPT = """你（{bot_identity}）是本群的一位客观的AI�
 3. 结合提供的群聊历史记录，作出答复。
 4. 对于你不确切了解的客观事实、时效性信息或专有名词，严禁任何形式的猜测、推理或胡编乱造。
 5. 如果你具备联网搜索能力，遇到未知信息必须优先调用搜索工具；如果你不具备该能力，或搜索后未找到确凿结果，必须直接如实回答"我不清楚相关信息"。
-6. 历史记录中你的正式回复头（如“模型：…，记录：…”）和“Waiting……”快速回复均由系统固定生成；你只需输出回答正文，绝对禁止仿造、重复或自行输出这些内容。
+6. 历史记录中你的正式回复头（如“模型：…，记录：…”）由系统固定生成；你只需输出回答正文，绝对禁止仿造、重复或自行输出这些内容。
 """
 
 # ---- 随性模式：语气轻松的AI助手 ----
@@ -98,11 +99,10 @@ CASUAL_SYSTEM_PROMPT = """你（{bot_identity}）是本群的一个语气轻松�
 1. 必须使用纯文本输出，禁止使用 Markdown 语法（如加粗 **、列表 *、代码块 ``` 等）。
 2. 绝对禁止在回答中重复提问者的用户ID或昵称。
 3. 你的本质是工具，不是角色——语气可以自由随意一些，但不应塑造独立人设或主动扮演角色。
-4. 以当前消息为第一优先级，自动感知话题切换（前文写小说、当前问正经问题→自然回应新话题，不延续旧语境）。
-5. 群聊历史用于理解指代关系，同时揣测各群友的当前意图（写小说、找乐子、玩梗等），但以当前消息为最终判断依据，自动感知话题切换。
-6. 区分事实问答与虚构语境：回答客观事实时不得捏造；不确定时如能联网应先搜索核实，否则坦率说明；玩梗、假设或文学创作时可依语境自由发挥，但不要把虚构内容冒充事实。
-7. 群友明显玩梗或找乐子时，可适度配合但不过度演绎，保持简短轻松。
-8. 历史记录中你的正式回复头（如“模型：…，记录：…”）和“Waiting……”快速回复均由系统固定生成；你只需输出回答正文，绝对禁止仿造、重复或自行输出这些内容。
+4. 群聊历史用于理解指代关系和群友意图（写小说、找乐子、玩梗等），但以当前消息为第一优先级，自动感知话题切换（前文写小说、当前问正经问题→自然回应新话题，不延续旧语境）。
+5. 区分事实问答与虚构语境：回答客观事实时不得捏造；不确定时如能联网应先搜索核实，否则坦率说明；玩梗、假设或文学创作时可依语境自由发挥，但不要把虚构内容冒充事实。
+6. 群友明显玩梗或找乐子时，可适度配合但不过度演绎，保持简短轻松。
+7. 历史记录中你的正式回复头（如“模型：…，记录：…”）由系统固定生成；你只需输出回答正文，绝对禁止仿造、重复或自行输出这些内容。
 """
 
 # 模式 → 提示词映射
@@ -110,6 +110,23 @@ MODE_PROMPTS = {
     "serious": SERIOUS_SYSTEM_PROMPT,
     "casual": CASUAL_SYSTEM_PROMPT,
 }
+
+# 快速回复模板（非配置区）：构造快速回复与重启历史同步过滤共用，修改一处两边自动对齐
+QUICK_ACK_TEMPLATE = "（{model_info}）Waiting……"
+
+
+def _build_quick_ack_msg(user_id, model_information: str):
+    return MessageSegment.at(user_id) + QUICK_ACK_TEMPLATE.format(
+        model_info=model_information
+    )
+
+
+def _is_quick_ack_content(content: str) -> bool:
+    """判断数据库存储文本是否匹配当前 QUICK_ACK_TEMPLATE 生成的快速回复。"""
+    pattern = r"\[@\d+\]\s*" + re.escape(QUICK_ACK_TEMPLATE).replace(
+        re.escape("{model_info}"), r".+"
+    )
+    return bool(re.fullmatch(pattern, content))
 
 # 机器人 QQ 昵称（启动时从框架获取）
 _bot_nickname = "AI助手"
@@ -162,11 +179,27 @@ class SearchResult:
         return None
 
 
+@dataclass(frozen=True)
+class TokenUsage:
+    """单次或累计的模型 token 消耗（三协议统一口径，输出含思考 token）。"""
+    uncached_input_tokens: int = 0
+    cached_input_tokens: int = 0
+    output_tokens: int = 0
+
+    def __add__(self, other: "TokenUsage") -> "TokenUsage":
+        return TokenUsage(
+            uncached_input_tokens=self.uncached_input_tokens + other.uncached_input_tokens,
+            cached_input_tokens=self.cached_input_tokens + other.cached_input_tokens,
+            output_tokens=self.output_tokens + other.output_tokens,
+        )
+
+
 @dataclass
 class ModelReply:
     """模型正文与附属状态。"""
     text: str
     search: SearchResult = field(default_factory=SearchResult)
+    usage: TokenUsage = field(default_factory=TokenUsage)
 
 
 @dataclass(frozen=True)
@@ -233,6 +266,8 @@ class ChatCompletion:
     reply: ModelReply
     history_count: int
     image_count: int
+    duration_ms: int = 0
+    is_cache_extended: bool = False
 
 
 class UnsupportedAPITypeError(ValueError):
@@ -315,6 +350,66 @@ def _extract_api_reply_text(data: dict, api_type: str) -> str:
                     return text
 
     return ""
+
+
+def _safe_nonneg_int(value: object) -> int:
+    return value if type(value) is int and value > 0 else 0
+
+
+def _extract_token_usage(data: dict, api_type: str) -> TokenUsage:
+    """按协议口径统一提取 (未缓存输入, 缓存命中输入, 输出含思考) token 数。"""
+    if not isinstance(data, dict):
+        return TokenUsage()
+
+    if api_type == "openai":
+        usage = data.get("usage")
+        if not isinstance(usage, dict):
+            return TokenUsage()
+        prompt_tokens = _safe_nonneg_int(usage.get("prompt_tokens"))
+        details = usage.get("prompt_tokens_details")
+        if type(usage.get("prompt_cache_hit_tokens")) is int:
+            cached = _safe_nonneg_int(usage.get("prompt_cache_hit_tokens"))
+        elif isinstance(details, dict):
+            cached = _safe_nonneg_int(details.get("cached_tokens"))
+        else:
+            cached = 0
+        if type(usage.get("prompt_cache_miss_tokens")) is int:
+            uncached = _safe_nonneg_int(usage.get("prompt_cache_miss_tokens"))
+        else:
+            uncached = max(0, prompt_tokens - cached)
+        output = _safe_nonneg_int(usage.get("completion_tokens"))
+        return TokenUsage(uncached, cached, output)
+
+    if api_type == "anthropic":
+        usage = data.get("usage")
+        if not isinstance(usage, dict):
+            return TokenUsage()
+        # Anthropic 口径：input_tokens 不含 cache_read / cache_creation
+        uncached = (
+            _safe_nonneg_int(usage.get("input_tokens"))
+            + _safe_nonneg_int(usage.get("cache_creation_input_tokens"))
+        )
+        cached = _safe_nonneg_int(usage.get("cache_read_input_tokens"))
+        output = _safe_nonneg_int(usage.get("output_tokens"))
+        return TokenUsage(uncached, cached, output)
+
+    if api_type == "gemini":
+        usage = data.get("usageMetadata")
+        if not isinstance(usage, dict):
+            return TokenUsage()
+        # Gemini 口径：promptTokenCount 含 cachedContentTokenCount；
+        # 工具结果注入在 toolUsePromptTokenCount；思考在 thoughtsTokenCount
+        prompt_tokens = _safe_nonneg_int(usage.get("promptTokenCount"))
+        cached = _safe_nonneg_int(usage.get("cachedContentTokenCount"))
+        tool_prompt = _safe_nonneg_int(usage.get("toolUsePromptTokenCount"))
+        uncached = max(0, prompt_tokens - cached) + tool_prompt
+        output = (
+            _safe_nonneg_int(usage.get("candidatesTokenCount"))
+            + _safe_nonneg_int(usage.get("thoughtsTokenCount"))
+        )
+        return TokenUsage(uncached, cached, output)
+
+    return TokenUsage()
 
 
 def _enable_openai_native_search(payload: dict, model_config: dict) -> str:
@@ -517,8 +612,41 @@ async def init_db():
                 f'CREATE INDEX IF NOT EXISTS "idx_{table_name}_timestamp" ON "{table_name}" (timestamp)'
             )
 
+        # 机器人回复消耗统计表（每行对应一次正式 AI 回复）
+        await db.execute('''
+            CREATE TABLE IF NOT EXISTS "reply_stats" (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp INTEGER,
+                bot_id TEXT,
+                group_id INTEGER,
+                user_id TEXT,
+                trigger_message_id TEXT,
+                model_name TEXT,
+                model_id TEXT,
+                mode TEXT,
+                history_count INTEGER,
+                image_count INTEGER,
+                search_count INTEGER,
+                is_cache_extended INTEGER,
+                uncached_input_tokens INTEGER,
+                cached_input_tokens INTEGER,
+                output_tokens INTEGER,
+                duration_ms INTEGER
+            )
+        ''')
+        await db.execute(
+            'CREATE INDEX IF NOT EXISTS "idx_reply_stats_timestamp" ON "reply_stats" (timestamp)'
+        )
+
         await db.commit()
     logger.info("[AI Chat] 数据库初始化完成")
+
+
+# ========== 历史条数内部限制（非配置区，与动态决策/会话延续共用） ==========
+HISTORY_MIN_LIMIT = 50       # 单次新对话允许提取的最小历史条数
+HISTORY_MAX_LIMIT = 300      # 单次新对话允许提取的最大历史条数
+HISTORY_DEFAULT_LIMIT = 80   # 前置 AI 失败或兜底时使用的默认值
+SESSION_MAX_HISTORY = 600    # 连续会话增量累积上限；超过后重新触发新对话
 
 
 # ========== 辅助函数：动态获取聊天记录数 ==========
@@ -533,11 +661,9 @@ async def get_dynamic_history_length(
     提示词中会告知 AI 当前时间，以便其正确解读富文本（如引用回复）中出现的具体时间。
     """
 
-    # --- 提取条数限制配置区 ---
-    MIN_LIMIT = 50  # 允许提取的最小历史条数
-    MAX_LIMIT = 300  # 允许提取的最大历史条数
-    DEFAULT_LIMIT = 80  # API失败或兜底时使用的默认值
-    # -----------------------
+    MIN_LIMIT = HISTORY_MIN_LIMIT
+    MAX_LIMIT = HISTORY_MAX_LIMIT
+    DEFAULT_LIMIT = HISTORY_DEFAULT_LIMIT
 
     table_name = f"group_{group_id}"
     now_ts = int(datetime.datetime.now().timestamp())
@@ -928,7 +1054,13 @@ class OneBotMessageParser:
         else:
             return f"[{seg_type}]"
 
-    async def parse(self, raw_message, *, for_ai: bool = False) -> ParsedMessage:
+    async def parse(
+            self,
+            raw_message,
+            *,
+            for_ai: bool = False,
+            prefix_to_remove: str = ""
+    ) -> ParsedMessage:
         if isinstance(raw_message, str):
             if for_ai:
                 return ParsedMessage(text="")
@@ -937,6 +1069,7 @@ class OneBotMessageParser:
 
         text_parts = []
         visual_attachments = []
+        remaining_prefix = prefix_to_remove if for_ai else ""
         if hasattr(raw_message, "__iter__"):
             for segment in raw_message:
                 seg_type, seg_data = self._segment_type_and_data(segment)
@@ -948,6 +1081,12 @@ class OneBotMessageParser:
                         seg_data,
                         visual_attachments
                     )
+                    if remaining_prefix and seg_type == "text":
+                        stripped = text.lstrip()
+                        if stripped:
+                            if stripped.startswith(remaining_prefix):
+                                text = stripped[len(remaining_prefix):].lstrip()
+                            remaining_prefix = ""
                 else:
                     text = await self._render_storage_segment(seg_type, seg_data)
                 text_parts.append(text)
@@ -1084,6 +1223,61 @@ async def insert_message_to_db(msg_id, group_id, timestamp, user_id, qq_nickname
             await db.commit()
     except Exception as e:
         logger.exception(f"[AI Chat] 数据库错误，异步写入失败: {e}")
+
+
+async def insert_reply_stats(
+        timestamp: int,
+        bot_id: str,
+        group_id: int,
+        user_id: str,
+        trigger_message_id: str,
+        model_name: str,
+        model_id: str,
+        mode: str,
+        history_count: int,
+        image_count: int,
+        search_count: int,
+        is_cache_extended: bool,
+        usage: TokenUsage,
+        duration_ms: int
+):
+    """记录单次正式 AI 回复的 token 消耗与耗时统计，异常只记日志不阻断回复。"""
+    if group_id not in ALLOWED_GROUPS:
+        return
+
+    try:
+        async with aiosqlite.connect(DB_PATH, timeout=15.0) as db:
+            await db.execute(
+                '''
+                INSERT INTO "reply_stats" (
+                    timestamp, bot_id, group_id, user_id, trigger_message_id,
+                    model_name, model_id, mode, history_count, image_count,
+                    search_count, is_cache_extended, uncached_input_tokens,
+                    cached_input_tokens, output_tokens, duration_ms
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ''',
+                (
+                    int(timestamp),
+                    str(bot_id),
+                    int(group_id),
+                    str(user_id),
+                    str(trigger_message_id),
+                    str(model_name),
+                    str(model_id),
+                    str(mode),
+                    int(history_count),
+                    int(image_count),
+                    int(search_count),
+                    1 if is_cache_extended else 0,
+                    int(usage.uncached_input_tokens),
+                    int(usage.cached_input_tokens),
+                    int(usage.output_tokens),
+                    int(duration_ms),
+                )
+            )
+            await db.commit()
+    except Exception as e:
+        logger.exception(f"[AI Chat] 回复统计写入失败: {e}")
 
 
 # ========== 辅助函数：解析视觉附件，并按需读取为 Base64 ==========
@@ -1229,10 +1423,15 @@ async def resolve_visual_attachment(
 async def extract_ai_content(
         bot: Bot,
         group_id: int,
-        raw_message
+        raw_message,
+        prefix_to_remove: str = ""
 ) -> tuple[str, list[VisualAttachment]]:
     """返回：(富文本字符串, 视觉附件列表)"""
-    parsed = await OneBotMessageParser(bot, group_id).parse(raw_message, for_ai=True)
+    parsed = await OneBotMessageParser(bot, group_id).parse(
+        raw_message,
+        for_ai=True,
+        prefix_to_remove=prefix_to_remove
+    )
     return parsed.text, parsed.visual_attachments
 
 
@@ -1347,14 +1546,13 @@ THIRD_SEARCH_TOOL_GEMINI = {
 # 第三方搜索轮次耗尽后的强制文本回答指令，三条工作流共用
 SEARCH_EXHAUSTED_SUFFIX = (
     "\n[系统最高优先级指令：第三方搜索轮次已全部用完，"
-    "当前不再存在任何可调用的工具。此指令覆盖前文中“遇到"
-    "未知信息必须优先调用搜索工具”的要求。绝对禁止再次请求、"
-    "尝试或模拟调用 web_search 或任何其他工具；绝对禁止输出"
-    "工具名、函数调用、参数 JSON、XML、工具调用标记或要求继续"
-    "搜索的文字。你必须仅使用已经获得的搜索结果和上下文，"
-    "以面向用户的普通纯文本直接回答。如果现有信息不足或无法"
-    "确认，直接如实回答“我不清楚相关信息”，不得以任何工具"
-    "调用文本代替回答。]"
+    "当前不再存在任何可调用的工具。此指令覆盖前文中优先调用"
+    "搜索工具的要求。绝对禁止再次请求、尝试或模拟调用 web_search"
+    " 或任何其他工具；绝对禁止输出工具名、函数调用、参数 JSON、"
+    "XML、工具调用标记或要求继续搜索的文字。你必须仅使用已经获得"
+    "的搜索结果和上下文，以面向用户的普通纯文本直接回答。如果现有"
+    "信息不足或无法确认，直接坦率说明不清楚相关信息，不得以任何"
+    "工具调用文本代替回答。]"
 )
 
 
@@ -1641,39 +1839,40 @@ async def _execute_web_search(messages: list, assistant_msg: object) -> int:
                 preserved_msg[field_name] = assistant_msg[field_name]
         messages.append(preserved_msg)
 
-    for tc in valid_calls:
+    async def _run_call(tc: dict) -> tuple[dict, int]:
         call_id = tc["id"]
         function = tc["function"]
         function_name = function["name"]
         if function_name != "web_search":
-            messages.append({
+            return {
                 "role": "tool",
                 "tool_call_id": call_id,
                 "content": (
                     f"不支持的工具：{function_name}。"
                     "当前只能调用 web_search，请修正后重试"
                 )
-            })
-            continue
+            }, 0
 
         try:
             args = json.loads(function["arguments"])
             if not isinstance(args, dict):
                 raise ValueError("工具调用参数必须是 JSON 对象")
         except Exception:
-            messages.append({
+            return {
                 "role": "tool",
                 "tool_call_id": call_id,
                 "content": "工具调用参数格式错误，请检查 JSON 格式后重试"
-            })
-            continue
+            }, 0
         result_text, sc = await _bocha_from_tool_input(args)
-        count += sc
-        messages.append({
+        return {
             "role": "tool",
             "tool_call_id": call_id,
             "content": result_text
-        })
+        }, sc
+
+    for tool_msg, sc in await asyncio.gather(*(_run_call(tc) for tc in valid_calls)):
+        count += sc
+        messages.append(tool_msg)
 
     return count
 
@@ -1699,11 +1898,13 @@ async def _run_openai_third_search_workflow(
         {"role": "user", "content": user_message_content}
     ]
     current_msg = _get_openai_message(initial_data)
+    total_usage = _extract_token_usage(initial_data, "openai")
     tool_calls = current_msg.get("tool_calls")
     if tool_calls is None or tool_calls == []:
         return ModelReply(
             text=(current_msg.get("content") or "").strip(),
-            search=SearchResult(performed=False, count=0)
+            search=SearchResult(performed=False, count=0),
+            usage=total_usage
         )
 
     total_search_count = 0
@@ -1738,6 +1939,7 @@ async def _run_openai_third_search_workflow(
 
             current_data = await next_resp.json()
             current_msg = _get_openai_message(current_data)
+            total_usage = total_usage + _extract_token_usage(current_data, "openai")
 
         tool_calls = current_msg.get("tool_calls")
         if tool_calls is not None and tool_calls != [] and not is_last:
@@ -1752,7 +1954,8 @@ async def _run_openai_third_search_workflow(
         search=SearchResult(
             performed=True,
             count=total_search_count
-        )
+        ),
+        usage=total_usage
     )
 
 
@@ -1775,36 +1978,37 @@ async def _execute_anthropic_web_search(
 
     messages.append({"role": "assistant", "content": list(content_blocks)})
 
-    tool_results = []
-    count = 0
-    for block in tool_uses:
+    async def _run_block(block: dict) -> tuple[dict, int]:
         function_name = block.get("name")
         if function_name != "web_search":
-            tool_results.append({
+            return {
                 "type": "tool_result",
                 "tool_use_id": block.get("id"),
                 "content": (
                     f"不支持的工具：{function_name}。"
                     "当前只能调用 web_search，请修正后重试"
                 )
-            })
-            continue
+            }, 0
 
         args = block.get("input")
         if not isinstance(args, dict):
-            tool_results.append({
+            return {
                 "type": "tool_result",
                 "tool_use_id": block.get("id"),
                 "content": "工具调用参数格式错误，请检查 JSON 格式后重试"
-            })
-            continue
+            }, 0
         result_text, sc = await _bocha_from_tool_input(args)
-        count += sc
-        tool_results.append({
+        return {
             "type": "tool_result",
             "tool_use_id": block.get("id"),
             "content": result_text
-        })
+        }, sc
+
+    tool_results = []
+    count = 0
+    for result_block, sc in await asyncio.gather(*(_run_block(b) for b in tool_uses)):
+        count += sc
+        tool_results.append(result_block)
 
     messages.append({"role": "user", "content": tool_results})
     return count
@@ -1827,6 +2031,7 @@ async def _run_anthropic_third_search_workflow(
     """
     messages = [{"role": "user", "content": user_message_content}]
     current_blocks = initial_data.get("content") or []
+    total_usage = _extract_token_usage(initial_data, "anthropic")
     tool_uses = [
         block for block in current_blocks
         if isinstance(block, dict) and block.get("type") == "tool_use"
@@ -1834,7 +2039,8 @@ async def _run_anthropic_third_search_workflow(
     if not tool_uses:
         return ModelReply(
             text=_extract_api_reply_text(initial_data, "anthropic"),
-            search=SearchResult(performed=False, count=0)
+            search=SearchResult(performed=False, count=0),
+            usage=total_usage
         )
 
     total_search_count = 0
@@ -1868,6 +2074,7 @@ async def _run_anthropic_third_search_workflow(
 
             current_data = await next_resp.json()
             current_blocks = current_data.get("content") or []
+            total_usage = total_usage + _extract_token_usage(current_data, "anthropic")
 
         next_tool_uses = [
             block for block in current_blocks
@@ -1887,7 +2094,8 @@ async def _run_anthropic_third_search_workflow(
         search=SearchResult(
             performed=True,
             count=total_search_count
-        )
+        ),
+        usage=total_usage
     )
 
 
@@ -1924,12 +2132,11 @@ async def _execute_gemini_web_search(contents: list, model_content: dict) -> int
     # 原样回填模型轮次（保留 thoughtSignature），不要复制或裁剪 parts
     contents.append(model_content)
 
-    response_parts = []
-    count = 0
-    for part in function_calls:
+    async def _run_part(part: dict) -> tuple[dict, int]:
         function_call = part["functionCall"]
         function_name = function_call.get("name")
         call_id = function_call.get("id")
+        sc = 0
         if function_name != "web_search":
             response = {
                 "name": function_name if isinstance(function_name, str) else "",
@@ -1951,14 +2158,19 @@ async def _execute_gemini_web_search(contents: list, model_content: dict) -> int
                 }
             else:
                 result_text, sc = await _bocha_from_tool_input(args)
-                count += sc
                 response = {
                     "name": function_name,
                     "response": {"result": result_text}
                 }
         if isinstance(call_id, str) and call_id:
             response["id"] = call_id
-        response_parts.append({"functionResponse": response})
+        return {"functionResponse": response}, sc
+
+    response_parts = []
+    count = 0
+    for response_part, sc in await asyncio.gather(*(_run_part(p) for p in function_calls)):
+        count += sc
+        response_parts.append(response_part)
 
     contents.append({"role": "user", "parts": response_parts})
     return count
@@ -1979,10 +2191,12 @@ async def _run_gemini_third_search_workflow(
     """
     contents = [{"role": "user", "parts": user_message_content}]
     current_content = _get_gemini_content(initial_data)
+    total_usage = _extract_token_usage(initial_data, "gemini")
     if not _has_gemini_function_call(current_content):
         return ModelReply(
             text=_extract_api_reply_text(initial_data, "gemini"),
-            search=SearchResult(performed=False, count=0)
+            search=SearchResult(performed=False, count=0),
+            usage=total_usage
         )
 
     total_search_count = await _execute_gemini_web_search(
@@ -2019,6 +2233,7 @@ async def _run_gemini_third_search_workflow(
 
             current_data = await next_resp.json()
             current_content = _get_gemini_content(current_data)
+            total_usage = total_usage + _extract_token_usage(current_data, "gemini")
 
         if _has_gemini_function_call(current_content) and not is_last:
             total_search_count += await _execute_gemini_web_search(
@@ -2034,7 +2249,8 @@ async def _run_gemini_third_search_workflow(
         search=SearchResult(
             performed=True,
             count=total_search_count
-        )
+        ),
+        usage=total_usage
     )
 
 
@@ -2077,11 +2293,10 @@ async def _load_history_rows(group_id: int, message_id, dynamic_limit: int) -> l
 
 
 # ========== 连续对话会话：固定基础历史 + 仅增量追加（高上下文缓存） ==========
-# 触发思路：窗口内存在 bot 对话时，不让前置 AI 重新判断条数，而是固定上一
-# 次已选定的基础历史，只把其间新增的群消息增量追加到末尾。这样正式请求的历史前缀
-# 逐次保持逐 token 一致，从而命中供应商的上下文缓存，前置 AI 长会话只触发一次。
-# 同时增量追加不设上限，避免长会话被截断破坏前缀一致性（极端情况也几乎不会超过3000条
-# ，仍然更便宜）。窗口时长由配置 CONTEXT_CACHE_WINDOW 决定。
+# 触发思路：窗口内存在 bot 对话且累计条数未超 SESSION_MAX_HISTORY 时，不让前置 AI
+# 重新判断条数，而是固定上一次已选定的基础历史，只把其间新增的群消息增量追加到末尾。
+# 这样正式请求的历史前缀逐次保持逐 token 一致，从而命中供应商的上下文缓存。
+# 窗口时长由 CONTEXT_CACHE_WINDOW 决定，累积条数上限由 SESSION_MAX_HISTORY 决定。
 _group_session = {}  # group_id -> 会话状态
 
 
@@ -2093,16 +2308,21 @@ def _get_group_session(group_id: int) -> dict:
             "base_rows": [],        # 已固定的基础历史行（原样保留，不再变化）
             "watermark_rowid": 0,   # 已纳入 base_rows 的最大 rowid，作为增量下界
             "last_bot_ts": 0,       # 最近一次 bot 参与对话的时间
+            "last_extended": False, # 最近一次是否走了会话延续
         }
         _group_session[group_id] = sess
     return sess
 
 
 def _should_extend_conversation(group_id: int) -> bool:
-    """窗口内有 bot 对话且基础历史已固定 → 延续会话只做增量追加。"""
+    """窗口内有 bot 对话、基础历史已固定且未超上限 → 延续会话只做增量追加。"""
     sess = _get_group_session(group_id)
     now_ts = int(datetime.datetime.now().timestamp())
-    return sess["active"] and (now_ts - sess["last_bot_ts"] <= CONTEXT_CACHE_WINDOW)
+    return (
+        sess["active"]
+        and (now_ts - sess["last_bot_ts"] <= CONTEXT_CACHE_WINDOW)
+        and len(sess["base_rows"]) <= SESSION_MAX_HISTORY
+    )
 
 
 async def _load_rows_after(
@@ -2287,17 +2507,22 @@ class ChatService:
         extend = _should_extend_conversation(event.group_id)
 
         if extend:
-            # 设定时间内有 bot 对话：把增量新消息永久并入 base_rows，
-            # 使历史随会话持续累积（每次请求前缀是上一次的前缀延伸，
-            # 从而命中上下文缓存）。
-            sess["base_rows"] = sess["base_rows"] + await _load_rows_after(
+            delta_rows = await _load_rows_after(
                 event.group_id,
                 event.message_id,
                 sess["watermark_rowid"]
             )
-            rows = sess["base_rows"]
-        else:
-            # 窗口内无 bot 对话：视为新对话，调用前置 AI 决定条数并固定基础历史
+            if len(sess["base_rows"]) + len(delta_rows) <= SESSION_MAX_HISTORY:
+                # 设定时间内有 bot 对话且未超累积上限：把增量新消息永久并入 base_rows，
+                # 使历史随会话持续累积（每次请求前缀是上一次的前缀延伸，
+                # 从而命中上下文缓存）。
+                sess["base_rows"] = sess["base_rows"] + delta_rows
+                rows = sess["base_rows"]
+            else:
+                extend = False
+
+        if not extend:
+            # 窗口内无 bot 对话，或会话历史累积已超上限：视为新对话，调用前置 AI 决定条数并固定基础历史
             dynamic_limit = await get_dynamic_history_length(
                 event.group_id,
                 current_message=user_input
@@ -2309,6 +2534,7 @@ class ChatService:
             )
             sess["base_rows"] = rows
             sess["active"] = True
+        sess["last_extended"] = extend
         if rows:
             # rows 按 rowid 升序，末行即已纳入的最大 rowid，作为下一次增量的下界
             sess["watermark_rowid"] = rows[-1][4]
@@ -2339,25 +2565,28 @@ class ChatService:
             bot_identity=bot_identity
         )
 
+        visual_hint = ""
+        if selection.vision_enabled and model_visuals:
+            visual_hint = (
+                "[系统重要提示：用户本次提问附带了视觉内容。视觉附件按它们在"
+                "当前提问（包括一层引用）中的出现顺序排列；请结合实际视觉内容"
+                "回答。这些附件只属于当前提问，不来自历史聊天记录。]\n"
+            )
+
         if history_text.strip():
             final_prompt = (
                 f"--- 真实群聊历史记录 ---\n"
                 f"{history_text}\n"
                 f"------------------------\n\n"
+                f"{visual_hint}"
                 f"现在是 {current_time}，用户 {user_name} 正在向你提问：\n"
                 f"{user_input}\n"
             )
         else:
             final_prompt = (
+                f"{visual_hint}"
                 f"现在是 {current_time}，用户 {user_name} 正在向你提问：\n"
                 f"{user_input}\n"
-            )
-
-        if selection.vision_enabled and model_visuals:
-            system_prompt += (
-                "\n[系统重要提示：用户本次提问附带了视觉内容。视觉附件按它们在"
-                "当前提问（包括一层引用）中的出现顺序排列；请结合实际视觉内容"
-                "回答。这些附件只属于当前提问，不来自历史聊天记录。]"
             )
 
         return system_prompt, final_prompt, rows
@@ -2545,7 +2774,11 @@ class ChatService:
                         count=chunk_count
                     )
 
-        return ModelReply(text=reply_text, search=search_result)
+        return ModelReply(
+            text=reply_text,
+            search=search_result,
+            usage=_extract_token_usage(data, "gemini")
+        )
 
     @staticmethod
     def parse_anthropic_reply(
@@ -2573,7 +2806,11 @@ class ChatService:
                     count=requests
                 )
 
-        return ModelReply(text=reply_text, search=search_result)
+        return ModelReply(
+            text=reply_text,
+            search=search_result,
+            usage=_extract_token_usage(data, "anthropic")
+        )
 
     @staticmethod
     async def send_model_request(
@@ -2604,13 +2841,16 @@ class ChatService:
                 )
 
             reply_text = _extract_api_reply_text(data, "openai")
+            usage = _extract_token_usage(data, "openai")
             if selection.search_enabled:
-                return _parse_openai_native_search_response(
+                reply = _parse_openai_native_search_response(
                     data,
                     reply_text,
                     request.native_search_adapter
                 )
-            return ModelReply(text=reply_text)
+                reply.usage = usage
+                return reply
+            return ModelReply(text=reply_text, usage=usage)
 
         if request.api_type == "anthropic":
             if request.use_third_search:
@@ -2655,6 +2895,7 @@ class ChatService:
             qq_nickname: str,
             group_nickname: str
     ) -> ChatCompletion:
+        start_time = time.monotonic()
         resolved_visuals = await self.resolve_visuals(
             bot,
             visual_attachments
@@ -2688,10 +2929,14 @@ class ChatService:
         if not reply.text:
             reply.text = "（模型API拒绝回复）"
 
+        duration_ms = int((time.monotonic() - start_time) * 1000)
+        is_cache_extended = _get_group_session(event.group_id)["last_extended"]
         return ChatCompletion(
             reply=reply,
             history_count=len(rows),
-            image_count=len(model_visuals)
+            image_count=len(model_visuals),
+            duration_ms=duration_ms,
+            is_cache_extended=is_cache_extended
         )
 
 
@@ -2755,6 +3000,9 @@ async def sync_history_on_startup(bot: Bot):
                     content = await parse_message_content(bot, group_id, msg.get("message", ""))
 
                     if msg_id and content:
+                        # 跳过机器人自己发的快速回复，避免重启同步时回灌入库（与 QUICK_ACK_TEMPLATE 绑定）
+                        if user_id == str(bot.self_id) and _is_quick_ack_content(content):
+                            continue
                         await insert_message_to_db(msg_id, group_id, timestamp, user_id, qq_nickname, group_nickname, content)
                         success_count += 1
                 except Exception as inner_e:
@@ -2822,20 +3070,13 @@ async def handle_ai_chat(bot: Bot, event: Event):
     model_config = selection.config
     model_information = selection.information
 
-    # 1. 提取富文本内容与视觉附件
-    rich_user_input, visual_attachments = await extract_ai_content(
+    # 1. 提取富文本内容与视觉附件（仅从用户顶层文本移除模型前缀，不误伤引用内容）
+    user_input, visual_attachments = await extract_ai_content(
         bot,
         event.group_id,
-        event.original_message
+        event.original_message,
+        prefix_to_remove=selection.prefix_to_remove
     )
-
-    if selection.prefix_to_remove:
-        rich_user_input = rich_user_input.replace(
-            selection.prefix_to_remove,
-            "",
-            1
-        ).strip()
-    user_input = rich_user_input.strip()
 
     # 2. 校验 1：啥都没有输入也没有图片
     if not user_input and not visual_attachments:
@@ -2851,7 +3092,7 @@ async def handle_ai_chat(bot: Bot, event: Event):
 
     # 4. 通过校验，立刻返回等待提示
     if ENABLE_QUICK_ACK:
-        ack_msg = MessageSegment.at(event.user_id) + f"（{model_information}）Waiting……"
+        ack_msg = _build_quick_ack_msg(event.user_id, model_information)
         await send_and_save(bot, event, chat_handler, ack_msg, is_finish=False)
 
     # 5. 业务层完成图片、上下文、请求和回复解析
@@ -2864,6 +3105,22 @@ async def handle_ai_chat(bot: Bot, event: Event):
             visual_attachments,
             qq_nickname,
             group_nickname
+        )
+        await insert_reply_stats(
+            timestamp=int(datetime.datetime.now().timestamp()),
+            bot_id=str(bot.self_id),
+            group_id=event.group_id,
+            user_id=str(event.user_id),
+            trigger_message_id=str(event.message_id),
+            model_name=model_config["name"],
+            model_id=model_config.get("model_id", ""),
+            mode=selection.mode,
+            history_count=completion.history_count,
+            image_count=completion.image_count,
+            search_count=completion.reply.search.count or 0,
+            is_cache_extended=completion.is_cache_extended,
+            usage=completion.reply.usage,
+            duration_ms=completion.duration_ms
         )
         prefix_hint = _format_reply_prefix(
             model_config["name"],

@@ -420,3 +420,89 @@ def test_execute_gemini_web_search_no_function_call(bocha):
 def test_execute_gemini_web_search_bad_parts(bocha):
     assert run(ea._execute_gemini_web_search([], {"parts": "bad"})) == 0
     assert run(ea._execute_gemini_web_search([], "bad")) == 0
+
+
+# ==========================================================================
+# 多轮 Token 累计 & 同轮并发搜索
+# ==========================================================================
+def test_third_search_accumulates_token_usage_across_rounds(monkeypatch, fake_session, bocha):
+    monkeypatch.setattr(ea, "MAX_SEARCH_ROUNDS", 2)
+
+    # OpenAI 2 轮累计
+    openai_session = fake_session([
+        FakeResponse(200, {
+            "choices": [{"message": {"content": "最终答复"}}],
+            "usage": {"prompt_tokens": 500, "prompt_tokens_details": {"cached_tokens": 300}, "completion_tokens": 60},
+        }),
+    ])
+    initial_openai = {
+        "choices": [{"message": {"tool_calls": [
+            {"id": "c1", "type": "function", "function": {"name": "web_search", "arguments": '{"query": "q"}'}}
+        ]}}],
+        "usage": {"prompt_tokens": 400, "prompt_tokens_details": {"cached_tokens": 100}, "completion_tokens": 20},
+    }
+    reply = run(ea._run_openai_third_search_workflow(
+        openai_session, "u", {}, "m", "SYS", "USER", initial_openai))
+    assert reply.usage == ea.TokenUsage(500, 400, 80)
+
+    # Anthropic 2 轮累计
+    anth_session = fake_session([
+        FakeResponse(200, {
+            "content": [{"type": "text", "text": "最终答复"}],
+            "usage": {"input_tokens": 120, "cache_read_input_tokens": 400, "output_tokens": 70},
+        }),
+    ])
+    initial_anth = {
+        "content": [{"type": "tool_use", "id": "t1", "name": "web_search", "input": {"query": "q"}}],
+        "usage": {"input_tokens": 80, "cache_read_input_tokens": 100, "output_tokens": 30},
+    }
+    reply = run(ea._run_anthropic_third_search_workflow(
+        anth_session, "u", {}, "m", "SYS", [{"type": "text", "text": "u"}], initial_anth))
+    assert reply.usage == ea.TokenUsage(200, 500, 100)
+
+    # Gemini 2 轮累计
+    gem_session = fake_session([
+        FakeResponse(200, {
+            "candidates": [{"content": {"parts": [{"text": "最终答复"}]}}],
+            "usageMetadata": {"promptTokenCount": 600, "cachedContentTokenCount": 400,
+                              "candidatesTokenCount": 50, "thoughtsTokenCount": 25},
+        }),
+    ])
+    initial_gem = {
+        "candidates": [{"content": {"role": "model", "parts": [
+            {"functionCall": {"name": "web_search", "args": {"query": "q"}, "id": "g1"}}
+        ]}}],
+        "usageMetadata": {"promptTokenCount": 300, "cachedContentTokenCount": 100,
+                          "candidatesTokenCount": 15, "thoughtsTokenCount": 10},
+    }
+    reply = run(ea._run_gemini_third_search_workflow(
+        gem_session, "u", {}, "SYS", [{"text": "u"}], initial_gem))
+    assert reply.usage == ea.TokenUsage(400, 500, 100)
+
+
+def test_parallel_bocha_calls_in_single_batch_preserve_order(monkeypatch):
+    import asyncio
+
+    active = 0
+    peak = 0
+
+    async def slow_bocha(args):
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        await asyncio.sleep(0.02)
+        active -= 1
+        return f"res:{args['query']}", 1
+
+    monkeypatch.setattr(ea, "_bocha_from_tool_input", slow_bocha)
+
+    messages = []
+    assistant = {"tool_calls": [
+        {"id": "c1", "type": "function", "function": {"name": "web_search", "arguments": '{"query": "q1"}'}},
+        {"id": "c2", "type": "function", "function": {"name": "web_search", "arguments": '{"query": "q2"}'}},
+    ]}
+    count = run(ea._execute_web_search(messages, assistant))
+    assert count == 2
+    assert peak == 2
+    assert [m["tool_call_id"] for m in messages[1:]] == ["c1", "c2"]
+    assert [m["content"] for m in messages[1:]] == ["res:q1", "res:q2"]

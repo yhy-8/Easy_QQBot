@@ -82,10 +82,21 @@ def test_image_without_vision_is_rejected(temp_db):
 
 
 def test_quick_ack_then_reply_and_save(temp_db, monkeypatch):
-    _patch_complete(monkeypatch, result=_chat_completion("正式答案"), recorder=None)
-    event = FakeEvent(group_id=GROUP, user_id=555, message=_at_bot_message("你好"))
+    completion = ea.ChatCompletion(
+        reply=ea.ModelReply(
+            text="正式答案",
+            search=ea.SearchResult(True, 2),
+            usage=ea.TokenUsage(120, 880, 95),
+        ),
+        history_count=10,
+        image_count=1,
+        duration_ms=1234,
+        is_cache_extended=True,
+    )
+    _patch_complete(monkeypatch, result=completion, recorder=None)
+    event = FakeEvent(group_id=GROUP, user_id=555, message_id="q100", message=_at_bot_message("你好"))
     with pytest.raises(ea.FinishedException):
-        run(ea.handle_ai_chat(FakeBot(), event))
+        run(ea.handle_ai_chat(FakeBot(self_id="999"), event))
 
     sent = [str(m) for m in ea.chat_handler.sent]
     assert any("Waiting……" in m for m in sent)
@@ -94,6 +105,19 @@ def test_quick_ack_then_reply_and_save(temp_db, monkeypatch):
     rows = run(_chat_rows())
     assert any("你好" in r[0] for r in rows)          # 用户触发消息
     assert any("正式答案" in r[0] for r in rows)       # 机器人正式回复
+
+    async def _stats_rows():
+        async with aiosqlite.connect(ea.DB_PATH) as db:
+            async with db.execute(
+                'SELECT bot_id, group_id, user_id, trigger_message_id, '
+                'history_count, image_count, search_count, is_cache_extended, '
+                'uncached_input_tokens, cached_input_tokens, output_tokens, duration_ms '
+                'FROM "reply_stats"'
+            ) as cursor:
+                return await cursor.fetchall()
+
+    stats = run(_stats_rows())
+    assert stats == [("999", GROUP, "555", "q100", 10, 1, 2, 1, 120, 880, 95, 1234)]
 
 
 def test_quick_ack_disabled(monkeypatch, temp_db):
@@ -114,6 +138,27 @@ def test_prefix_is_stripped_before_complete(temp_db, monkeypatch):
     assert recorder["user_input"] == "解释一下"
     assert recorder["selection"].config is ea.MODELS_CONFIG["A"]
     assert recorder["selection"].mode == "serious"
+
+
+def test_prefix_stripping_does_not_corrupt_quoted_content(temp_db, monkeypatch):
+    recorder = {}
+    _patch_complete(monkeypatch, result=_chat_completion(), recorder=recorder)
+    bot = FakeBot(self_id="999")
+    bot.msg_by_id["q1"] = {
+        "time": 1_700_000_000,
+        "sender": {"user_id": 111, "nickname": "张三", "card": ""},
+        "message": [{"type": "text", "data": {"text": "看下 https://example.com/article"}}],
+    }
+    event = FakeEvent(group_id=GROUP, message=[
+        MessageSegment("reply", {"id": "q1"}),
+        MessageSegment.at("999"),
+        MessageSegment.text(" /a 这链接讲啥"),
+    ])
+    with pytest.raises(ea.FinishedException):
+        run(ea.handle_ai_chat(bot, event))
+    assert "https://example.com/article" in recorder["user_input"]
+    assert recorder["user_input"].endswith("这链接讲啥")
+    assert "\n/a" not in recorder["user_input"]
 
 
 def test_search_prefix_in_reply(temp_db, monkeypatch):
@@ -251,3 +296,50 @@ def test_sync_login_info_failure_keeps_nickname(temp_db, monkeypatch):
     monkeypatch.setattr(bot, "get_login_info", boom)
     run(ea.sync_history_on_startup(bot))
     assert ea._bot_nickname == "AI助手"
+
+
+def test_sync_skips_bot_waiting_ack_but_keeps_formal_reply_and_user_msg(temp_db):
+    bot = FakeBot(self_id="999")
+    bot.group_history[GROUP] = {"messages": [
+        {
+            "message_id": "w1",
+            "time": 100,
+            "sender": {"user_id": 999, "nickname": "AI助手", "card": ""},
+            "message": [
+                {"type": "at", "data": {"qq": "555"}},
+                {"type": "text", "data": {"text": "（ds-v4.1-flash，CAS）Waiting……"}},
+            ],
+        },
+        {
+            "message_id": "w2",
+            "time": 101,
+            "sender": {"user_id": 999, "nickname": "AI助手", "card": ""},
+            "message": [
+                {"type": "at", "data": {"qq": "555"}},
+                {"type": "text", "data": {"text": " （ds-v4.1-flash，SER）Waiting……"}},
+            ],
+        },
+        {
+            "message_id": "r1",
+            "time": 102,
+            "sender": {"user_id": 999, "nickname": "AI助手", "card": ""},
+            "message": [
+                {"type": "at", "data": {"qq": "555"}},
+                {"type": "text", "data": {"text": "\n模型：ds-v4.1-flash，记录：50\n正式回复"}},
+            ],
+        },
+        {
+            "message_id": "u1",
+            "time": 103,
+            "sender": {"user_id": 555, "nickname": "群友", "card": ""},
+            "message": [
+                {"type": "at", "data": {"qq": "999"}},
+                {"type": "text", "data": {"text": "（ds-v4.1-flash，CAS）Waiting……"}},
+            ],
+        },
+    ]}
+    run(ea.sync_history_on_startup(bot))
+    rows = [r[0] for r in run(_chat_rows())]
+    assert len(rows) == 2
+    assert any("正式回复" in r for r in rows)
+    assert any("Waiting……" in r for r in rows)  # 普通群友发的不跳过

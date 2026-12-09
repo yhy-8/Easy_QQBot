@@ -118,3 +118,23 @@ def test_vision_and_search_enabled_read_flags():
 def test_exception_types():
     assert issubclass(ea.UnsupportedAPITypeError, ValueError)
     assert issubclass(ea.ModelHTTPError, RuntimeError)
+
+
+# --------------------------------------------------------------------------
+# TokenUsage 与快速回复模板绑定
+# --------------------------------------------------------------------------
+def test_token_usage_defaults_and_addition():
+    empty = ea.TokenUsage()
+    assert (empty.uncached_input_tokens, empty.cached_input_tokens, empty.output_tokens) == (0, 0, 0)
+    a = ea.TokenUsage(100, 200, 30)
+    b = ea.TokenUsage(40, 50, 60)
+    assert a + b == ea.TokenUsage(140, 250, 90)
+
+
+def test_quick_ack_template_stays_bound(monkeypatch):
+    monkeypatch.setattr(ea, "QUICK_ACK_TEMPLATE", "[{model_info}] 正在思考...")
+    msg = ea._build_quick_ack_msg(555, "m，CAS")
+    assert "[m，CAS] 正在思考..." in str(msg)
+    assert ea._is_quick_ack_content("[@555][m，CAS] 正在思考...") is True
+    assert ea._is_quick_ack_content("[@555] [m，CAS] 正在思考...") is True
+    assert ea._is_quick_ack_content("[@555]（m，CAS）Waiting……") is False

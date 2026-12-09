@@ -298,3 +298,27 @@ def test_reply_ai_skips_empty_type_segments():
 def test_top_level_ai_face_summary():
     assert parse(FakeBot(), [{"type": "face", "data": {"summary": "微笑"}}], for_ai=True).text == "微笑"
     assert parse(FakeBot(), [{"type": "face", "data": {}}], for_ai=True).text == "[表情包]"
+
+
+def test_prefix_to_remove_only_strips_first_non_empty_top_level_text():
+    bot = FakeBot(self_id="999")
+    bot.msg_by_id["m1"] = _reply_msg(message=[{"type": "text", "data": {"text": "/a 历史链接 https://x.com/abc"}}])
+    message = [
+        {"type": "reply", "data": {"id": "m1"}},
+        {"type": "text", "data": {"text": "   "}},
+        {"type": "at", "data": {"qq": "999"}},
+        {"type": "text", "data": {"text": " /a 看看 /a 这个"}},
+    ]
+    text, _ = run(ea.extract_ai_content(bot, GROUP, message, prefix_to_remove="/a"))
+    assert "/a 历史链接 https://x.com/abc" in text
+    assert text.endswith("看看 /a 这个")
+
+
+def test_prefix_to_remove_does_not_strip_when_first_text_differs():
+    bot = FakeBot(self_id="999")
+    message = [
+        {"type": "text", "data": {"text": "先说别的 "}},
+        {"type": "text", "data": {"text": "/a 后面"}},
+    ]
+    text, _ = run(ea.extract_ai_content(bot, GROUP, message, prefix_to_remove="/a"))
+    assert text == "先说别的 /a 后面"

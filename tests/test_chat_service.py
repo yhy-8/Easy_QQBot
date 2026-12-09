@@ -88,15 +88,21 @@ def test_resolve_visuals_preserves_order(monkeypatch, tmp_path):
 def test_complete_openai(temp_db, fake_session, monkeypatch):
     _seed_history(temp_db)
     selection = _selection(monkeypatch, _base_config())
-    session = fake_session([FakeResponse(200, {"choices": [{"message": {"content": "模型回答"}}]})])
+    session = fake_session([FakeResponse(200, {
+        "choices": [{"message": {"content": "模型回答"}}],
+        "usage": {"prompt_tokens": 200, "prompt_tokens_details": {"cached_tokens": 50}, "completion_tokens": 30},
+    })])
 
     completion = run(ea.chat_service.complete(
         FakeBot(), FakeEvent(group_id=GROUP, message_id="cur"), selection,
         "当前问题", [], "qq", "grp"))
 
     assert completion.reply.text == "模型回答"
+    assert completion.reply.usage == ea.TokenUsage(150, 50, 30)
     assert completion.history_count == 2
     assert completion.image_count == 0
+    assert completion.duration_ms >= 0
+    assert completion.is_cache_extended is False
     request = session.requests[0]
     assert request["json"]["messages"][0]["role"] == "system"
     assert "当前问题" in request["json"]["messages"][1]["content"]

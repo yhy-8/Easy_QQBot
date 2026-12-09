@@ -251,3 +251,75 @@ def test_parse_gemini_reply_search_disabled():
 def test_native_search_non_dict_container_is_skipped():
     reply = ea._parse_openai_native_search_response({"usage": "bad"}, "x", "generic_search")
     assert reply.search.performed is None
+
+
+# --------------------------------------------------------------------------
+# _extract_token_usage
+# --------------------------------------------------------------------------
+def test_extract_token_usage_openai_standard():
+    data = {
+        "usage": {
+            "prompt_tokens": 1000,
+            "prompt_tokens_details": {"cached_tokens": 800},
+            "completion_tokens": 120,
+        }
+    }
+    assert ea._extract_token_usage(data, "openai") == ea.TokenUsage(200, 800, 120)
+
+
+def test_extract_token_usage_openai_deepseek_fields():
+    data = {
+        "usage": {
+            "prompt_tokens": 1000,
+            "prompt_cache_hit_tokens": 750,
+            "prompt_cache_miss_tokens": 250,
+            "completion_tokens": 90,
+        }
+    }
+    assert ea._extract_token_usage(data, "openai") == ea.TokenUsage(250, 750, 90)
+
+
+def test_extract_token_usage_openai_without_cache_details():
+    data = {"usage": {"prompt_tokens": 300, "completion_tokens": 50}}
+    assert ea._extract_token_usage(data, "openai") == ea.TokenUsage(300, 0, 50)
+
+
+def test_extract_token_usage_anthropic():
+    data = {
+        "usage": {
+            "input_tokens": 200,
+            "cache_creation_input_tokens": 50,
+            "cache_read_input_tokens": 800,
+            "output_tokens": 150,
+        }
+    }
+    assert ea._extract_token_usage(data, "anthropic") == ea.TokenUsage(250, 800, 150)
+
+
+def test_extract_token_usage_gemini_with_thoughts_and_tool_prompt():
+    data = {
+        "usageMetadata": {
+            "promptTokenCount": 1000,
+            "cachedContentTokenCount": 600,
+            "toolUsePromptTokenCount": 248,
+            "candidatesTokenCount": 80,
+            "thoughtsTokenCount": 140,
+        }
+    }
+    assert ea._extract_token_usage(data, "gemini") == ea.TokenUsage(648, 600, 220)
+
+
+@pytest.mark.parametrize(
+    "data,api_type",
+    [
+        ("bad", "openai"),
+        ({}, "openai"),
+        ({"usage": "bad"}, "openai"),
+        ({"usage": "bad"}, "anthropic"),
+        ({"usageMetadata": "bad"}, "gemini"),
+        ({"usage": {"prompt_tokens": True, "completion_tokens": -5}}, "openai"),
+        ({"usage": {"input_tokens": 10}}, "unknown"),
+    ],
+)
+def test_extract_token_usage_malformed_and_invalid_values(data, api_type):
+    assert ea._extract_token_usage(data, api_type) == ea.TokenUsage(0, 0, 0)

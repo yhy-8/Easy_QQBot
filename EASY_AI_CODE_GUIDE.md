@@ -1,6 +1,6 @@
 # `easy_ai.py` 代码与架构说明
 
-> 本文用于快速索引 `easy_ai.py` 的源码结构、运行流程、数据约束、协议口径与扩展方式。具体实现细节请直接阅读源码。
+> 本文用于快速索引 `easy_ai.py` 的源码结构、运行流程、数据约束、协议口径与测试范围。具体实现细节请直接阅读源码。
 
 ---
 
@@ -38,8 +38,8 @@ easy_ai.py
 ├─ 通用辅助函数
 │  └─ _safe_nonneg_int() / _format_display_name() / _extract_event_nicknames()
 ├─ 第三方搜索提供方（可插拔）
-│  ├─ SEARCH_TOOL_NAME / SEARCH_TOOL_DESCRIPTION / SEARCH_EXHAUSTED_SUFFIX
-│  ├─ _normalize_search_count() / _format_search_entries() / _post_search_json()
+│  ├─ SEARCH_TOOL_NAME / SEARCH_TOOL_DESCRIPTION / SEARCH_CONTENT_MAX_CHARS / SEARCH_TOTAL_MAX_CHARS / SEARCH_EXHAUSTED_SUFFIX
+│  ├─ _has_api_key() / _clean_str_field() / _normalize_search_count() / _truncate_text() / _format_search_entries() / _post_search_json()
 │  ├─ BochaSearchProvider / DeepSeekSearchProvider / SEARCH_PROVIDERS
 │  └─ _get_active_search_provider() / _build_search_tool_spec() / _dispatch_web_search()
 ├─ 模型协议适配层
@@ -51,9 +51,9 @@ easy_ai.py
 ├─ HTTP 生命周期、配置检查与数据库
 │  ├─ driver / _http_session / init_http_session() / close_http_session() / get_http_session()
 │  ├─ validate_configuration()
-│  ├─ _connect_db() / init_db() / insert_message_to_db() / insert_reply_stats()
+│  ├─ _connect_db() / init_db() / insert_messages_batch() / insert_message_to_db() / insert_reply_stats()
 │  └─ _load_history_rows() / _load_rows_after() / _load_user_display_map()
-│     / _format_history_text() / _format_reply_prefix()
+│     / _format_history_lines() / _format_history_text() / _format_reply_prefix()
 ├─ 动态历史条数与连续对话会话
 │  ├─ HISTORY_MIN_LIMIT / HISTORY_MAX_LIMIT / HISTORY_DEFAULT_LIMIT / SESSION_MAX_HISTORY
 │  └─ _group_session / _get_group_session() / get_dynamic_history_length()
@@ -80,7 +80,7 @@ NoneBot 生命周期与事件
 │  └─ init_db()：开启 SQLite WAL 模式并建表与索引
 ├─ Bot 连接：sync_history_on_startup()
 │  ├─ 获取机器人 QQ 昵称写入 _bot_nickname
-│  └─ 遍历 ALLOWED_GROUPS 拉取近期群史 → 解析 → 跳过机器人自身快速回复 → insert_message_to_db()
+│  └─ 遍历 ALLOWED_GROUPS 拉取近期群史 → 解析 → 跳过机器人自身快速回复 → insert_messages_batch() 单事务落库
 ├─ 关闭阶段：close_http_session()
 ├─ 普通群消息：record_chat_history()（priority=1, block=False）
 │  ├─ 非群聊或非白名单群 → 返回
@@ -94,12 +94,13 @@ NoneBot 生命周期与事件
    ├─ 空输入校验（回复“何意味”）与视觉能力校验
    ├─ ENABLE_QUICK_ACK 开启时发送快速回复（is_finish=False，不入库）
    ├─ chat_service.complete()
+   │  ├─ 校验 selection.api_type ∈ PROTOCOLS
    │  ├─ resolve_visuals() → apply_visual_placeholders()
    │  ├─ build_prompts()
-   │  │  ├─ 判断 GroupSession 是否可延续（窗口内且累计 <= SESSION_MAX_HISTORY）
-   │  │  ├─ 延续：_load_rows_after() 增量追加；新对话：get_dynamic_history_length() → _load_history_rows()
-   │  │  ├─ GroupSession.commit() 提交快照、水印与 last_bot_ts
-   │  │  └─ 格式化历史、组装 system_prompt 与 final_prompt（有视觉时在历史之后插入视觉说明）
+   │  │  ├─ 持 GroupSession.lock 读取并更新单群会话状态（窗口内且累计 <= SESSION_MAX_HISTORY 则延续）
+   │  │  ├─ 延续：_load_rows_after() 增量追加并仅格式化增量行；新对话：get_dynamic_history_length() → _load_history_rows()
+   │  │  ├─ GroupSession.commit() 提交快照、已格式化前缀行、水印与 last_bot_ts，并返回本轮 is_cache_extended
+   │  │  └─ 组装 system_prompt 与 final_prompt（有视觉时在历史之后插入视觉说明）
    │  ├─ build_model_request()：通过 PROTOCOLS[api_type] 组装请求与工具声明
    │  ├─ send_model_request()：发送首轮，按是否启用第三方搜索进入 _run_third_search_loop() 或 protocol.parse_reply()
    │  └─ 空正文兜底为“（模型API拒绝回复）”，记录耗时并返回 ChatCompletion
@@ -123,7 +124,7 @@ NoneBot 生命周期与事件
 
 核心约束：
 
-- **同事务写入**：`insert_message_to_db()` 在同一事务内依次执行 `group_{id}` 的 `INSERT OR IGNORE` 与 `user_info` / `user_group_info` 的 UPSERT；异常只记日志不抛向事件层。
+- **同事务写入**：`insert_messages_batch()` / `insert_message_to_db()` 在同一事务内依次执行 `group_{id}` 的 `INSERT OR IGNORE` 与 `user_info` / `user_group_info` 的 UPSERT；异常只记日志不抛向事件层。启动同步按群单事务批量写入。
 - **快速回复不入库**：`send_and_save()` 仅在 `is_finish=True` 且拿到 `message_id` 时写库；`sync_history_on_startup()` 同步群史时通过 `_is_quick_ack_content()` 跳过机器人自身发出的快速回复，判断规则直接绑定 `QUICK_ACK_TEMPLATE`。
 - **`rowid` 顺序与上界**：历史查询（`_load_history_rows`）和增量追加（`_load_rows_after`）均以 `rowid` 为顺序和边界，排除当前 `message_id` 且上界限定为当前提问自身的 `rowid`。
 - **`reply_stats` 口径**：仅记录正式 AI 回复（含第三方搜索多轮累计 Token），不包含前置动态历史模型（`get_dynamic_history_length`）的 Token，也不包含校验拦截或请求失败的调用；写入在 `complete()` 完成后、`send_and_save()` 之前执行，异常只记日志不阻断回复。
@@ -138,9 +139,10 @@ NoneBot 生命周期与事件
 - `handle_ai_chat()` 在消息入库后通过 `has_at` 再次检查是否包含真正手动 `@` 机器人的消息段，纯引用或仅提及昵称的消息在入库后直接结束，不触发 AI 回复。这两层判定配合构成完整的触发逻辑，属于刻意设计。
 
 ### 4.2 会话缓存（`GroupSession`）
-- 每群维护一个进程内 `GroupSession`：在 `CONTEXT_CACHE_WINDOW` 内且累计历史 `<= SESSION_MAX_HISTORY`（600）时走增量延续，固定前缀历史不变以命中上游上下文缓存；超过窗口或超过 600 条时重新触发 `get_dynamic_history_length()`（50～300，默认 80）开始新对话。
-- `GroupSession.commit()` 在写入 `base_rows` 与 `watermark_rowid` 之后才更新 `last_bot_ts`。
-- 视觉附件提示插入在 `final_prompt` 的历史区块之后、当前提问之前，保持 `system_prompt` 与历史区块前缀稳定。
+- 每群维护一个进程内 `GroupSession`，包含按群独立的 `asyncio.Lock`、基础历史行 `base_rows`、已格式化历史行 `formatted_lines`、`watermark_rowid` 与 `last_bot_ts`。
+- 当会话处于 `CONTEXT_CACHE_WINDOW` 内且累计历史 `<= SESSION_MAX_HISTORY`（600）时，以增量方式追加 `rowid > watermark_rowid` 的新消息并仅格式化增量行，原有历史前缀保持不变；否则触发 `get_dynamic_history_length()`（经 `idx_group_{id}_timestamp` 索引单行聚合统计，区间 50～300，默认 80）开启新会话。
+- `build_prompts()` 在持有 `GroupSession.lock` 期间完成延续判定、历史读取与 `commit()`，并将本轮 `is_cache_extended` 作为返回值直接传递给 `complete()`。
+- 视觉附件提示位于 `final_prompt` 的历史区块之后、当前提问之前，`system_prompt` 与历史区块前缀不随视觉附件变化。
 
 ### 4.3 三协议与第三方搜索
 
@@ -150,29 +152,18 @@ NoneBot 生命周期与事件
 | `AnthropicProtocol` | 正式请求传 `max_tokens=65536` 且不关闭思考，前置 AI 传 `max_tokens=256` 并显式关闭思考；正文仅拼接 `type=="text"` 块；原生搜索使用 `web_search_20260209` 并读 `usage.server_tool_use.web_search_requests`；`input_tokens` 不含缓存，故未缓存输入为 `input_tokens + cache_creation_input_tokens` |
 | `GeminiProtocol` | 正文从后向前取最后一个非空且 `thought` 不为 `True` 的 `text`；原生搜索用 `googleSearch` 并读 `groundingMetadata`；`promptTokenCount` 含缓存、工具注入在 `toolUsePromptTokenCount`、思考在 `thoughtsTokenCount`（并入输出）；第三方搜索原样回填模型 `content`（保留 `thoughtSignature`）并回填 `functionCall.id` |
 
-- **可插拔第三方搜索**：`SEARCH_PROVIDERS` 内置 `bocha`（`BochaSearchProvider`）与 `deepseek`（`DeepSeekSearchProvider`，端点 `/v1/tools/search`）。每个提供方在 `THIRD_SEARCH_CONFIGS` 中独立维护自身参数，并各自声明工具参数 schema；模型请求层通过 `_build_search_tool_spec(api_type)` 和 `_dispatch_web_search(args)` 与搜索提供方解耦。
-- 第三方搜索仅在模型 `search=False`、`ENABLE_THIRD_SEARCH=True`、`MAX_SEARCH_ROUNDS > 0` 且当前提供方已配置 `api_key` 时生效；原生搜索优先。同轮多个 `web_search` 调用使用 `asyncio.gather` 并发执行并保序回填，末轮移除工具并追加 `SEARCH_EXHAUSTED_SUFFIX`。
+- **可插拔第三方搜索**：`SEARCH_PROVIDERS` 内置 `bocha`（`BochaSearchProvider`）与 `deepseek`（`DeepSeekSearchProvider`，端点 `/v1/tools/search`，提取标题、链接、来源、时间、摘要、概要与正文）。每个提供方在 `THIRD_SEARCH_CONFIGS` 中独立维护自身参数与工具参数 schema，由各模型协议的 `build_tool_spec()` 包装为对应协议的工具声明；单条正文与单次搜索输出分别以 `SEARCH_CONTENT_MAX_CHARS` 和 `SEARCH_TOTAL_MAX_CHARS` 为字符上限截断。
+- 第三方搜索仅在模型 `search=False`、`ENABLE_THIRD_SEARCH=True`、`MAX_SEARCH_ROUNDS > 0` 且当前提供方已配置非空 `api_key` 时生效；原生搜索优先。同轮多个 `web_search` 调用通过 `asyncio.gather` 并发执行并按原序回填；末轮保持 `system` / `systemInstruction` 不变，将 `SEARCH_EXHAUSTED_SUFFIX` 附加在末轮工具结果尾部（Anthropic 保留 `tools` 并传 `tool_choice={"type": "none"}`，Gemini 保留 `tools` 并传 `toolConfig.functionCallingConfig.mode="NONE"`，OpenAI 不传 `tools`）。
 - `SearchResult.prefix_value()`：正数显示 `搜索：N`；确认搜过且结果为 0 显示 `搜索：False`；未搜或无可核实信息时不显示。
 
 ### 4.4 消息解析、视觉与异常策略
 - `OneBotMessageParser`：存储与 AI 共用 `_render_common_segment()` 与未知段 `[seg_type]` 兜底；引用仅展开一层；模型前缀仅从顶层首个非空 `text` 段移除，不修改引用内容。
-- 视觉附件：仅结构化 `image` 段进入视觉列表，读取前 64 字节文件头判断真实格式（仅 JPEG / PNG / WebP 转 Base64 发送），失败或不支持格式只在原占位标签追加说明。
+- 视觉附件：仅结构化 `image` 段进入视觉列表，校验文件体积不超过 `MAX_VISUAL_FILE_BYTES`（20 MB）后读取前 64 字节文件头判断真实格式（仅 JPEG / PNG / WebP 转 Base64 发送），失败、超限或不支持格式只在原占位标签追加说明。
 - 发送与异常：`_send_loop()` 按 `SEND_RETRY_INTERVAL` 重试并受 `SEND_RETRY_TIMEOUT` 收口，正式回复彻底失败时改发带最后异常文本的备用提示；`FinishedException` 必须重抛；预期失败（非 200、超时、重试）记 `warning`，非预期深层异常记 `logger.exception`。
 
 ---
 
-## 5. 扩展索引
-
-| 扩展目标 | 涉及位置 |
-|---|---|
-| 新增 OneBot 消息段 | `OneBotMessageParser._SIMPLE_SEGMENT_LABELS` / `_render_common_segment`（存储与 AI 有差异时改对应 `_render_*_segment`） |
-| 新增第三方搜索服务 | 新增 `XxxSearchProvider`（实现 `tool_parameters`、`search`、`run_tool_call`），注册到 `SEARCH_PROVIDERS`，并在 `THIRD_SEARCH_CONFIGS` 添加对应配置项 |
-| 新增模型协议 | 新增 `XxxProtocol`（实现 `build_url`、`build_headers`、`build_decision_payload`、`build_chat_request`、`extract_text`、`extract_usage`、`parse_reply` 及第三方搜索四个钩子），注册到 `PROTOCOLS` |
-| 新增 OpenAI 原生搜索厂商 | `_enable_openai_native_search()` 与 `_parse_openai_native_search_response()` |
-
----
-
-## 6. 测试与回归检查
+## 5. 测试与回归检查
 
 `tests/` 通过 `tests/conftest.py` 注入最小 NoneBot 桩，不依赖真实框架与网络：
 
@@ -194,7 +185,7 @@ python -m coverage run -m pytest && python -m coverage report -m easy_ai.py
 | `test_search.py` | `BochaSearchProvider`、`DeepSeekSearchProvider`、工具 schema 与统一分发 |
 | `test_third_search_workflows.py` | `_run_third_search_loop`、三协议工具执行、并发搜索与多轮 Token 累计 |
 | `test_model_request.py` | 三协议请求组装、OpenAI 原生搜索、第三方搜索工具切换 |
-| `test_cache_session.py` | `GroupSession` 新对话/延续、600 条上限、前缀与视觉提示位置、群隔离 |
+| `test_cache_session.py` | `GroupSession` 新对话/延续、600 条上限、前缀与视觉提示位置、并发与群隔离 |
 | `test_dynamic_history.py` | 固定算法、前置 AI 三协议、时间分桶与异常回退 |
 | `test_database.py` | 建表、聊天三表与 `reply_stats` 写入、历史查询与回复头 |
 | `test_send_and_save.py` | 重发收口、备用提示、快速回复不入库 |

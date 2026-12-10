@@ -100,6 +100,27 @@ def test_timeout_fallback_uses_napcat_reason(temp_db, monkeypatch):
     assert "消息发送失败，原因：napcat: blocked" in rows[0][0]
 
 
+def test_timeout_fallback_empty_error_uses_exception_name(temp_db, monkeypatch):
+    monkeypatch.setattr(ea, "SEND_RETRY_TIMEOUT", 0.05)
+    monkeypatch.setattr(ea, "SEND_RETRY_INTERVAL", 0.01)
+    matcher = ea.chat_handler
+    event = FakeEvent(group_id=GROUP, user_id=555)
+    formal = _formal_msg("超时测试")
+
+    async def send(msg):
+        if msg is formal:
+            raise asyncio.TimeoutError()
+        matcher.sent.append(msg)
+        return {"message_id": "fallback-2"}
+
+    monkeypatch.setattr(matcher, "send", send)
+    fallback = lambda reason: _formal_msg(f"（原因：{reason}）")
+    with pytest.raises(ea.FinishedException):
+        run(ea.send_and_save(FakeBot(), event, matcher, formal,
+                             is_finish=True, fallback_msg=fallback))
+    assert "（原因：TimeoutError）" in str(matcher.sent[-1])
+
+
 def test_send_result_without_message_id_is_not_saved(temp_db):
     matcher = ea.chat_handler
     matcher.send_result = {"status": "ok"}

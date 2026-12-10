@@ -70,7 +70,9 @@ def _selection(api_type="openai", search=False, vision=False, **overrides):
 def test_api_url_per_protocol():
     assert _selection("openai").api_url == "https://host/base"
     assert _selection("anthropic").api_url == "https://host/base/v1/messages"
+    assert _selection("anthropic", api_url="https://host/base/").api_url == "https://host/base/v1/messages"
     assert _selection("gemini").api_url == "https://host/base/mid:generateContent"
+    assert _selection("gemini", api_url="https://host/base/").api_url == "https://host/base/mid:generateContent"
 
 
 def test_api_type_defaults_to_openai():

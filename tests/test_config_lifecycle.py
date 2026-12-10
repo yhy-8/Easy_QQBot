@@ -67,15 +67,23 @@ def test_unknown_api_type(logger, monkeypatch):
 
 def test_third_search_validation_warnings(logger, monkeypatch):
     monkeypatch.setattr(ea, "ENABLE_THIRD_SEARCH", True)
+    monkeypatch.setattr(ea, "MAX_SEARCH_ROUNDS", 0)
     monkeypatch.setattr(ea, "THIRD_SEARCH_PROVIDER", "unregistered")
     run(ea.validate_configuration())
+    assert any("MAX_SEARCH_ROUNDS" in m for m in _warnings(logger))
     assert any("未注册" in m for m in _warnings(logger))
 
     logger.records.clear()
+    monkeypatch.setattr(ea, "MAX_SEARCH_ROUNDS", 3)
     monkeypatch.setattr(ea, "THIRD_SEARCH_PROVIDER", "deepseek")
-    monkeypatch.setattr(ea, "THIRD_SEARCH_CONFIGS", {"deepseek": {"api_key": ""}})
+    monkeypatch.setattr(ea, "THIRD_SEARCH_CONFIGS", {"deepseek": {"api_key": "   "}})
     run(ea.validate_configuration())
     assert any("缺少配置或 api_key" in m for m in _warnings(logger))
+
+    logger.records.clear()
+    monkeypatch.setattr(ea, "THIRD_SEARCH_CONFIGS", {"deepseek": {"api_key": "dk", "default_count": 999}})
+    run(ea.validate_configuration())
+    assert any("default_count" in m for m in _warnings(logger))
 
 
 # --------------------------------------------------------------------------

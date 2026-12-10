@@ -124,10 +124,28 @@ def test_resolve_uses_image_base_dir_basename(monkeypatch, tmp_path):
 
 def test_resolve_missing_file_times_out(monkeypatch, tmp_path):
     monkeypatch.setattr(ea, "IMAGE_BASE_DIR", "")
+    sleeps = []
+
+    async def fake_sleep(delay):
+        sleeps.append(delay)
+
+    monkeypatch.setattr(ea.asyncio, "sleep", fake_sleep)
     attachment = ea.VisualAttachment("[图片]", file_id="", local_path=str(tmp_path / "missing.png"))
-    resolved = run(ea.resolve_visual_attachment(FakeBot(), attachment, max_retries=1, wait_time=0))
+    resolved = run(ea.resolve_visual_attachment(FakeBot(), attachment, max_retries=3, wait_time=0.5))
     assert not resolved.sendable
     assert "无法获取视觉内容" in resolved.placeholder
+    # 3 次重试只在中间睡 2 次，末次失败后不再多睡
+    assert sleeps == [0.5, 0.5]
+
+
+def test_resolve_oversized_file_is_rejected(monkeypatch, tmp_path):
+    monkeypatch.setattr(ea, "IMAGE_BASE_DIR", "")
+    monkeypatch.setattr(ea, "MAX_VISUAL_FILE_BYTES", 8)
+    png = _write(tmp_path, "big.png")
+    attachment = ea.VisualAttachment("[图片]", file_id="", local_path=str(png))
+    resolved = run(ea.resolve_visual_attachment(FakeBot(), attachment, max_retries=1, wait_time=0))
+    assert not resolved.sendable
+    assert resolved.placeholder == "[图片（未发送：图片体积过大）]"
 
 
 def test_resolve_unsupported_format(monkeypatch, tmp_path):

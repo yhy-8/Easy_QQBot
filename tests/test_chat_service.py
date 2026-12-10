@@ -143,10 +143,55 @@ def test_complete_with_vision_image(temp_db, fake_session, monkeypatch, tmp_path
 def test_complete_unsupported_api_type(temp_db, monkeypatch):
     _seed_history(temp_db)
     selection = _selection(monkeypatch, _base_config(api_type="mystery"))
+    called = False
+
+    async def fail_if_called(*args, **kwargs):
+        nonlocal called
+        called = True
+        return []
+
+    monkeypatch.setattr(ea.ChatService, "resolve_visuals", staticmethod(fail_if_called))
     with pytest.raises(ea.UnsupportedAPITypeError):
         run(ea.chat_service.complete(
             FakeBot(), FakeEvent(group_id=GROUP, message_id="cur"), selection,
             "问题", [], "qq", "grp"))
+    # 不支持的协议在进入视觉解析与动态历史前即快速失败
+    assert called is False
+
+
+def test_concurrent_complete_preserves_per_request_cache_extended(temp_db, monkeypatch):
+    import asyncio
+
+    _seed_history(temp_db)
+    selection = _selection(monkeypatch, _base_config())
+    first_entered = asyncio.Event()
+    release_first = asyncio.Event()
+
+    async def fake_send(session, sel, req):
+        if "第一个问题" in req.payload["messages"][1]["content"]:
+            first_entered.set()
+            await release_first.wait()
+            return ea.ModelReply(text="回答1")
+        return ea.ModelReply(text="回答2")
+
+    monkeypatch.setattr(ea.ChatService, "send_model_request", staticmethod(fake_send))
+
+    async def scenario():
+        t1 = asyncio.create_task(ea.chat_service.complete(
+            FakeBot(), FakeEvent(group_id=GROUP, message_id="c1"), selection,
+            "第一个问题", [], "qq", "grp"))
+        await first_entered.wait()
+        # 第一笔仍在等待模型响应时，第二笔延续会话并完成
+        c2 = await ea.chat_service.complete(
+            FakeBot(), FakeEvent(group_id=GROUP, message_id="c2"), selection,
+            "第二个问题", [], "qq", "grp")
+        release_first.set()
+        c1 = await t1
+        return c1, c2
+
+    c1, c2 = run(scenario())
+    assert c1.is_cache_extended is False
+    assert c2.is_cache_extended is True
 
 
 def test_complete_anthropic_native_search(temp_db, fake_session, monkeypatch):

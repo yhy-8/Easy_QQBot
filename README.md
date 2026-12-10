@@ -56,7 +56,7 @@
 今天的主要AI动态有……
 ```
 
-### 第三方搜索（模型无搜索能力，启用博查API兜底）
+### 第三方搜索（模型无搜索能力，启用博查 / DeepSeek 等第三方搜索兜底）
 ```
 用户 @机器人 /a 最近有什么科技新闻
 机器人 @用户 （ds-v4-pro，CAS）Waiting……
@@ -248,4 +248,4 @@ python -m coverage run -m pytest && python -m coverage report -m
 ```
 
 覆盖消息解析、三种 API 协议、第三方搜索三条工作流、数据库与统计表不变量、高缓存会话、
-发送/写库与事件入口。细节见 `EASY_AI_CODE_GUIDE.md` §6。
+发送/写库与事件入口。细节见 `EASY_AI_CODE_GUIDE.md` §5。

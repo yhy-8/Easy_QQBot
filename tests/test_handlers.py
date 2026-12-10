@@ -169,6 +169,26 @@ def test_search_prefix_in_reply(temp_db, monkeypatch):
     assert any("搜索：4" in str(m) for m in ea.chat_handler.sent)
 
 
+def test_formal_reply_send_failure_uses_build_fallback(temp_db, monkeypatch):
+    monkeypatch.setattr(ea, "ENABLE_QUICK_ACK", False)
+    monkeypatch.setattr(ea, "SEND_RETRY_TIMEOUT", 0.05)
+    monkeypatch.setattr(ea, "SEND_RETRY_INTERVAL", 0.01)
+    _patch_complete(monkeypatch, result=_chat_completion("敏感正文"))
+
+    orig_send = ea.chat_handler.send
+
+    async def send_block_formal(msg):
+        if "敏感正文" in str(msg):
+            raise RuntimeError("napcat风控拦截")
+        return await orig_send(msg)
+
+    monkeypatch.setattr(ea.chat_handler, "send", send_block_formal)
+    event = FakeEvent(group_id=GROUP, message=_at_bot_message())
+    with pytest.raises(ea.FinishedException):
+        run(ea.handle_ai_chat(FakeBot(), event))
+    assert any("消息发送失败，原因：napcat风控拦截" in str(m) for m in ea.chat_handler.sent)
+
+
 @pytest.mark.parametrize(
     "error,expected",
     [

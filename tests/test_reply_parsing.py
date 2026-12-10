@@ -133,6 +133,7 @@ def test_native_search_server_side_tool_usage():
             "server_side_tool_usage": {
                 "WEB_SEARCH": 2,
                 "FILE_SEARCH": 1,
+                "NEG_SEARCH": -5,
                 "other": 9,
                 "bad": "3",
             }
@@ -210,7 +211,11 @@ def test_gemini_parse_reply():
 
     assert ea.GeminiProtocol.parse_reply(
         {"candidates": [{"content": {"parts": [{"text": "a"}]},
-                         "groundingMetadata": {"groundingChunks": [{"other": 1}]}}]},
+                         "groundingMetadata": {"groundingChunks": [None, "bad", {"other": 1}]}}]},
+        _sel("gemini", search=True)).search.prefix_value() is None
+    assert ea.GeminiProtocol.parse_reply(
+        {"candidates": [{"content": {"parts": [{"text": "a"}]},
+                         "groundingMetadata": "malformed"}]},
         _sel("gemini", search=True)).search.prefix_value() is None
     assert ea.GeminiProtocol.parse_reply(
         {"candidates": [{"content": {"parts": [{"text": "a"}]}}]},

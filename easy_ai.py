@@ -277,9 +277,10 @@ class GroupSession:
     """单群连续对话缓存状态：固定基础历史 + 增量追加以命中上下文缓存。"""
     active: bool = False
     base_rows: list = field(default_factory=list)
+    formatted_lines: list[str] = field(default_factory=list)
     watermark_rowid: int = 0
     last_bot_ts: int = 0
-    last_extended: bool = False
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False, compare=False)
 
     def can_extend(self, now_ts: int | None = None) -> bool:
         """窗口内有 bot 对话、基础历史已固定且未超累积上限时允许延续。"""
@@ -290,14 +291,13 @@ class GroupSession:
             and len(self.base_rows) <= SESSION_MAX_HISTORY
         )
 
-    def commit(self, rows: list, *, extended: bool) -> None:
-        """提交本轮历史快照与水印，并在提交完成后更新 last_bot_ts。"""
+    def commit(self, rows: list, formatted_lines: list[str] | None = None) -> None:
+        """提交本轮历史快照、已格式化前缀行与水印，并在提交完成后更新 last_bot_ts。"""
         self.base_rows = rows
+        self.formatted_lines = list(formatted_lines) if formatted_lines is not None else []
         self.active = True
-        self.last_extended = extended
         if rows:
             self.watermark_rowid = rows[-1][4]
-        # 必须在会话状态提交之后打点，防止并发请求把尚未完成的新对话误判为延续
         self.last_bot_ts = int(datetime.datetime.now().timestamp())
 
 
@@ -330,6 +330,8 @@ def _extract_event_nicknames(event: GroupMessageEvent) -> tuple[str, str]:
 # ========== 第三方搜索提供方（可插拔） ==========
 SEARCH_TOOL_NAME = "web_search"
 SEARCH_TOOL_DESCRIPTION = "搜索互联网获取实时信息，当你不确定或需要最新信息时使用"
+SEARCH_CONTENT_MAX_CHARS = 4000   # 单条网页正文最大字符数，防止 need_content 撑爆上下文
+SEARCH_TOTAL_MAX_CHARS = 30000    # 单次搜索结果总字符上限
 
 SEARCH_EXHAUSTED_SUFFIX = (
     "\n[系统最高优先级指令：第三方搜索轮次已全部用完，"
@@ -343,18 +345,59 @@ SEARCH_EXHAUSTED_SUFFIX = (
 )
 
 
-def _normalize_search_count(count: object, default_count: int, label: str) -> int:
+def _has_api_key(config: object) -> bool:
+    return (
+        isinstance(config, dict)
+        and isinstance(config.get("api_key"), str)
+        and bool(config["api_key"].strip())
+    )
+
+
+def _clean_str_field(item: dict, key: str) -> str:
+    val = item.get(key)
+    return val.strip() if isinstance(val, str) else ""
+
+
+def _sanitize_default_count(value: object, fallback: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return fallback
+    return min(max(value, 1), 50)
+
+
+def _normalize_search_count(
+        count: object,
+        default_count: object,
+        label: str,
+        *,
+        fallback: int = 10
+) -> int:
+    safe_default = _sanitize_default_count(default_count, fallback)
+    if count is None:
+        return safe_default
     if isinstance(count, bool) or not isinstance(count, int):
-        logger.warning(f"[AI Chat] {label}条数 count={count!r} 无效，按默认 {default_count} 请求")
-        return default_count
+        logger.warning(f"[AI Chat] {label}条数 count={count!r} 无效，按默认 {safe_default} 请求")
+        return safe_default
     clamped = min(max(count, 1), 50)
     if clamped != count:
         logger.warning(f"[AI Chat] {label}条数 count={count} 超出 1-50，本次按 {clamped} 请求")
     return clamped
 
 
-def _format_search_entries(entries: list[dict], label: str) -> tuple[str, int]:
-    """把规范化后的网页结果条目拼装为面向模型的纯文本。"""
+def _truncate_text(text: str, max_chars: int, suffix: str = "…（已截断）") -> str:
+    if max_chars <= 0 or len(text) <= max_chars:
+        return text
+    return text[:max_chars].rstrip() + suffix
+
+
+def _format_tool_call_result(search_text: str, count: int, ok: bool) -> tuple[str, int]:
+    return (
+        search_text if search_text else ("搜索无结果" if ok else "搜索失败"),
+        count,
+    )
+
+
+def _format_search_entries(entries: list[dict | None], label: str) -> tuple[str, int]:
+    """把规范化后的网页结果条目拼装为面向模型的纯文本，并对长正文与总长度做截断保护。"""
     lines = ["[网络搜索结果]"]
     valid_count = 0
     skipped_count = 0
@@ -387,13 +430,18 @@ def _format_search_entries(entries: list[dict], label: str) -> tuple[str, int]:
         if summary and summary != snippet:
             lines.append(f"   全文概要：{summary}")
         if content and content != summary and content != snippet:
-            lines.append(f"   网页正文：{content}")
+            lines.append(f"   网页正文：{_truncate_text(content, SEARCH_CONTENT_MAX_CHARS)}")
 
     if skipped_count:
         logger.warning(f"[AI Chat] {label}结果中有 {skipped_count} 条格式异常，已跳过")
     if valid_count == 0:
         return "", 0
-    return "\n".join(lines), valid_count
+    result = _truncate_text(
+        "\n".join(lines),
+        SEARCH_TOTAL_MAX_CHARS,
+        suffix="\n…（搜索结果过长，已截断）",
+    )
+    return result, valid_count
 
 
 async def _post_search_json(
@@ -440,6 +488,7 @@ async def _post_search_json(
 class BochaSearchProvider:
     """博查 AI 搜索服务适配。"""
     DEFAULT_URL = "https://api.bocha.cn/v1/web-search"
+    DEFAULT_COUNT = 25
     FRESHNESS_VALUES = ("noLimit", "oneDay", "oneWeek", "oneMonth", "oneYear")
 
     @classmethod
@@ -466,9 +515,9 @@ class BochaSearchProvider:
                 return False
         return False
 
-    @staticmethod
-    def tool_parameters(config: dict) -> dict:
-        default_count = config.get("default_count", 25)
+    @classmethod
+    def tool_parameters(cls, config: dict) -> dict:
+        default_count = _sanitize_default_count(config.get("default_count"), cls.DEFAULT_COUNT)
         default_summary = "true" if config.get("default_summary", True) else "false"
         return {
             "type": "object",
@@ -530,25 +579,22 @@ class BochaSearchProvider:
             count: object = None,
             summary: object = None
     ) -> tuple[str, int, bool]:
-        api_key = config.get("api_key", "")
-        api_url = config.get("api_url") or cls.DEFAULT_URL
-        if not api_key or not query:
+        if not _has_api_key(config) or not isinstance(query, str) or not query.strip():
             return "", 0, False
         if not cls.is_valid_freshness(freshness):
             logger.warning(f"[AI Chat] 博查搜索时间范围无效: {freshness!r}")
             return "", 0, False
 
-        default_count = config.get("default_count", 25)
+        api_key = config["api_key"].strip()
+        api_url = config.get("api_url") or cls.DEFAULT_URL
         default_summary = bool(config.get("default_summary", True))
         request_count = _normalize_search_count(
-            default_count if count is None else count,
-            default_count,
-            "博查搜索"
+            count, config.get("default_count"), "博查搜索", fallback=cls.DEFAULT_COUNT
         )
         request_summary = summary if isinstance(summary, bool) else default_summary
 
         body = {
-            "query": query,
+            "query": query.strip(),
             "freshness": freshness,
             "summary": request_summary,
             "count": request_count,
@@ -592,18 +638,14 @@ class BochaSearchProvider:
         if not results:
             return "", 0, True
 
-        def clean(item: dict, key: str) -> str:
-            val = item.get(key)
-            return val.strip() if isinstance(val, str) else ""
-
         entries = [
             {
-                "title": clean(item, "name"),
-                "url": clean(item, "url"),
-                "site_name": clean(item, "siteName"),
-                "date_pub": clean(item, "datePublished"),
-                "snippet": clean(item, "snippet"),
-                "summary": clean(item, "summary"),
+                "title": _clean_str_field(item, "name"),
+                "url": _clean_str_field(item, "url"),
+                "site_name": _clean_str_field(item, "siteName"),
+                "date_pub": _clean_str_field(item, "datePublished"),
+                "snippet": _clean_str_field(item, "snippet"),
+                "summary": _clean_str_field(item, "summary"),
             } if isinstance(item, dict) else None
             for item in results
         ]
@@ -613,9 +655,9 @@ class BochaSearchProvider:
     @classmethod
     async def run_tool_call(cls, args: dict, config: dict) -> tuple[str, int]:
         query = args.get("query", "")
-        include = args.get("include", "")
-        exclude = args.get("exclude", "")
-        freshness = args.get("freshness", "noLimit")
+        include = "" if args.get("include") is None else args.get("include")
+        exclude = "" if args.get("exclude") is None else args.get("exclude")
+        freshness = "noLimit" if args.get("freshness") is None else args.get("freshness")
         if (not isinstance(query, str) or not query.strip()
                 or not isinstance(include, str) or not isinstance(exclude, str)):
             return "工具调用参数格式错误，请检查参数类型和搜索词后重试", 0
@@ -636,20 +678,18 @@ class BochaSearchProvider:
             count=args.get("count"),
             summary=args.get("summary")
         )
-        return (
-            search_text if search_text else ("搜索无结果" if ok else "搜索失败"),
-            sc,
-        )
+        return _format_tool_call_result(search_text, sc, ok)
 
 
 class DeepSeekSearchProvider:
     """DeepSeek 官方 Search API（/v1/tools/search）适配。"""
     DEFAULT_URL = "https://api.deepseek.com/v1/tools/search"
+    DEFAULT_COUNT = 10
     MAX_QUERY_LEN = 128
 
     @classmethod
     def tool_parameters(cls, config: dict) -> dict:
-        default_count = config.get("default_count", 10)
+        default_count = _sanitize_default_count(config.get("default_count"), cls.DEFAULT_COUNT)
         default_need_content = "true" if config.get("default_need_content", False) else "false"
         return {
             "type": "object",
@@ -694,29 +734,27 @@ class DeepSeekSearchProvider:
             ori_question: str = "",
             need_content: object = None
     ) -> tuple[str, int, bool]:
-        api_key = config.get("api_key", "")
-        api_url = config.get("api_url") or cls.DEFAULT_URL
-        if not api_key or not query or len(query) > cls.MAX_QUERY_LEN:
+        cleaned_query = query.strip() if isinstance(query, str) else ""
+        if not _has_api_key(config) or not cleaned_query or len(cleaned_query) > cls.MAX_QUERY_LEN:
             return "", 0, False
 
-        default_count = config.get("default_count", 10)
+        api_key = config["api_key"].strip()
+        api_url = config.get("api_url") or cls.DEFAULT_URL
         default_need_content = bool(config.get("default_need_content", False))
         request_count = _normalize_search_count(
-            default_count if count is None else count,
-            default_count,
-            "DeepSeek搜索"
+            count, config.get("default_count"), "DeepSeek搜索", fallback=cls.DEFAULT_COUNT
         )
         request_need_content = (
             need_content if isinstance(need_content, bool) else default_need_content
         )
 
         body: dict = {
-            "query": query,
+            "query": cleaned_query,
             "count": request_count,
             "need_content": request_need_content,
         }
-        if ori_question:
-            body["ori_question"] = ori_question[:cls.MAX_QUERY_LEN]
+        if isinstance(ori_question, str) and ori_question.strip():
+            body["ori_question"] = ori_question.strip()[:cls.MAX_QUERY_LEN]
         localization = config.get("localization", "")
         if isinstance(localization, str) and localization.strip():
             body["localization"] = localization.strip()
@@ -737,17 +775,15 @@ class DeepSeekSearchProvider:
         if not results:
             return "", 0, True
 
-        def clean(item: dict, key: str) -> str:
-            val = item.get(key)
-            return val.strip() if isinstance(val, str) else ""
-
         entries = [
             {
-                "title": clean(item, "title"),
-                "url": clean(item, "url"),
-                "snippet": clean(item, "snippet"),
-                "summary": clean(item, "summary"),
-                "content": clean(item, "content"),
+                "title": _clean_str_field(item, "title"),
+                "url": _clean_str_field(item, "url"),
+                "site_name": _clean_str_field(item, "site_name"),
+                "date_pub": _clean_str_field(item, "date"),
+                "snippet": _clean_str_field(item, "snippet"),
+                "summary": _clean_str_field(item, "summary"),
+                "content": _clean_str_field(item, "content"),
             } if isinstance(item, dict) else None
             for item in results
         ]
@@ -773,10 +809,7 @@ class DeepSeekSearchProvider:
             ori_question=ori_question.strip() if isinstance(ori_question, str) else "",
             need_content=args.get("need_content")
         )
-        return (
-            search_text if search_text else ("搜索无结果" if ok else "搜索失败"),
-            sc,
-        )
+        return _format_tool_call_result(search_text, sc, ok)
 
 
 SEARCH_PROVIDERS = {
@@ -791,7 +824,7 @@ def _get_active_search_provider() -> tuple[type | None, dict | None]:
         return None, None
     provider = SEARCH_PROVIDERS.get(THIRD_SEARCH_PROVIDER)
     config = THIRD_SEARCH_CONFIGS.get(THIRD_SEARCH_PROVIDER)
-    if provider is None or not isinstance(config, dict) or not config.get("api_key"):
+    if provider is None or not _has_api_key(config):
         return None, None
     return provider, config
 
@@ -801,30 +834,14 @@ def _build_search_tool_spec(api_type: str) -> dict:
     provider, config = _get_active_search_provider()
     if provider is None or config is None:
         provider = SEARCH_PROVIDERS.get(THIRD_SEARCH_PROVIDER, BochaSearchProvider)
-        config = THIRD_SEARCH_CONFIGS.get(THIRD_SEARCH_PROVIDER) or {}
-    parameters = provider.tool_parameters(config)
-    if api_type == "anthropic":
-        return {
-            "name": SEARCH_TOOL_NAME,
-            "description": SEARCH_TOOL_DESCRIPTION,
-            "input_schema": parameters,
-        }
-    if api_type == "gemini":
-        return {
-            "functionDeclarations": [{
-                "name": SEARCH_TOOL_NAME,
-                "description": SEARCH_TOOL_DESCRIPTION,
-                "parameters": parameters,
-            }]
-        }
-    return {
-        "type": "function",
-        "function": {
-            "name": SEARCH_TOOL_NAME,
-            "description": SEARCH_TOOL_DESCRIPTION,
-            "parameters": parameters,
-        }
-    }
+        raw_cfg = THIRD_SEARCH_CONFIGS.get(THIRD_SEARCH_PROVIDER)
+        config = raw_cfg if isinstance(raw_cfg, dict) else {}
+    protocol = PROTOCOLS.get(api_type, OpenAIProtocol)
+    return protocol.build_tool_spec(
+        SEARCH_TOOL_NAME,
+        SEARCH_TOOL_DESCRIPTION,
+        provider.tool_parameters(config),
+    )
 
 
 async def _dispatch_web_search(args: dict) -> tuple[str, int]:
@@ -909,8 +926,8 @@ def _parse_openai_native_search_response(
         server_usage = container.get("server_side_tool_usage")
         if isinstance(server_usage, dict):
             count = sum(
-                value for key, value in server_usage.items()
-                if type(value) is int and "SEARCH" in str(key).upper()
+                _safe_nonneg_int(value) for key, value in server_usage.items()
+                if "SEARCH" in str(key).upper()
             )
             if count > 0:
                 return ModelReply(
@@ -947,6 +964,17 @@ class OpenAIProtocol:
         return {
             "Content-Type": "application/json",
             "Authorization": f"Bearer {api_key}",
+        }
+
+    @staticmethod
+    def build_tool_spec(name: str, description: str, parameters: dict) -> dict:
+        return {
+            "type": "function",
+            "function": {
+                "name": name,
+                "description": description,
+                "parameters": parameters,
+            },
         }
 
     @staticmethod
@@ -1151,17 +1179,24 @@ class OpenAIProtocol:
             history: list,
             is_last: bool
     ) -> dict:
-        payload: dict = {
-            "model": model_id,
-            "messages": history if not is_last else [
+        if not is_last:
+            return {
+                "model": model_id,
+                "messages": history,
+                "stream": False,
+                "tools": [_build_search_tool_spec("openai")],
+            }
+        # 末轮不改写 system 以保护前缀 KV 缓存，将禁止续搜指令追加到最后一条 tool 结果尾部
+        if history and isinstance(history[-1], dict) and history[-1].get("role") == "tool":
+            last_msg = dict(history[-1])
+            last_msg["content"] = f"{last_msg.get('content', '')}{SEARCH_EXHAUSTED_SUFFIX}"
+            messages = [*history[:-1], last_msg]
+        else:
+            messages = [
                 {"role": "system", "content": system_prompt + SEARCH_EXHAUSTED_SUFFIX},
                 *history[1:],
-            ],
-            "stream": False,
-        }
-        if not is_last:
-            payload["tools"] = [_build_search_tool_spec("openai")]
-        return payload
+            ]
+        return {"model": model_id, "messages": messages, "stream": False}
 
 
 class AnthropicProtocol:
@@ -1169,7 +1204,7 @@ class AnthropicProtocol:
 
     @staticmethod
     def build_url(config: dict) -> str:
-        return f"{config['api_url']}/v1/messages"
+        return f"{config['api_url'].rstrip('/')}/v1/messages"
 
     @staticmethod
     def build_headers(api_key: str) -> dict:
@@ -1177,6 +1212,14 @@ class AnthropicProtocol:
             "Content-Type": "application/json",
             "x-api-key": api_key,
             "anthropic-version": ANTHROPIC_VERSION,
+        }
+
+    @staticmethod
+    def build_tool_spec(name: str, description: str, parameters: dict) -> dict:
+        return {
+            "name": name,
+            "description": description,
+            "input_schema": parameters,
         }
 
     @staticmethod
@@ -1353,14 +1396,31 @@ class AnthropicProtocol:
             history: list,
             is_last: bool
     ) -> dict:
+        # Anthropic 协议要求历史含 tool_use/tool_result 时保留 tools；
+        # 末轮通过 tool_choice=none 禁调工具并在末条 user 尾部追加指令，兼顾协议合规与前缀缓存。
         payload: dict = {
             "model": model_id,
             "max_tokens": ANTHROPIC_MAX_TOKENS,
-            "system": system_prompt if not is_last else system_prompt + SEARCH_EXHAUSTED_SUFFIX,
+            "system": system_prompt,
             "messages": history,
+            "tools": [_build_search_tool_spec("anthropic")],
         }
-        if not is_last:
-            payload["tools"] = [_build_search_tool_spec("anthropic")]
+        if is_last:
+            payload["tool_choice"] = {"type": "none"}
+            if (
+                    history
+                    and isinstance(history[-1], dict)
+                    and history[-1].get("role") == "user"
+                    and isinstance(history[-1].get("content"), list)
+            ):
+                last_msg = dict(history[-1])
+                last_msg["content"] = [
+                    *history[-1]["content"],
+                    {"type": "text", "text": SEARCH_EXHAUSTED_SUFFIX.strip()},
+                ]
+                payload["messages"] = [*history[:-1], last_msg]
+            else:
+                payload["system"] = system_prompt + SEARCH_EXHAUSTED_SUFFIX
         return payload
 
 
@@ -1369,13 +1429,23 @@ class GeminiProtocol:
 
     @staticmethod
     def build_url(config: dict) -> str:
-        return f"{config['api_url']}/{config['model_id']}:generateContent"
+        return f"{config['api_url'].rstrip('/')}/{config['model_id']}:generateContent"
 
     @staticmethod
     def build_headers(api_key: str) -> dict:
         return {
             "Content-Type": "application/json",
             "x-goog-api-key": api_key,
+        }
+
+    @staticmethod
+    def build_tool_spec(name: str, description: str, parameters: dict) -> dict:
+        return {
+            "functionDeclarations": [{
+                "name": name,
+                "description": description,
+                "parameters": parameters,
+            }]
         }
 
     @staticmethod
@@ -1468,16 +1538,23 @@ class GeminiProtocol:
             count=0 if selection.search_enabled else None,
         )
         if selection.search_enabled:
-            candidates = data.get("candidates") or []
-            candidate = candidates[0] if candidates and isinstance(candidates[0], dict) else {}
-            grounding_metadata = candidate.get("groundingMetadata", {})
-            if grounding_metadata:
-                queries = grounding_metadata.get("webSearchQueries", [])
-                if queries:
+            candidates = data.get("candidates") if isinstance(data, dict) else None
+            candidate = (
+                candidates[0]
+                if isinstance(candidates, list) and candidates and isinstance(candidates[0], dict)
+                else {}
+            )
+            grounding_metadata = candidate.get("groundingMetadata")
+            if isinstance(grounding_metadata, dict) and grounding_metadata:
+                queries = grounding_metadata.get("webSearchQueries")
+                if isinstance(queries, list) and queries:
                     search_result = SearchResult(performed=True, count=len(queries))
                 else:
-                    chunks = grounding_metadata.get("groundingChunks", [])
-                    chunk_count = len([chunk for chunk in chunks if "web" in chunk])
+                    chunks = grounding_metadata.get("groundingChunks")
+                    chunk_count = (
+                        sum(1 for chunk in chunks if isinstance(chunk, dict) and "web" in chunk)
+                        if isinstance(chunks, list) else 0
+                    )
                     search_result = SearchResult(performed=chunk_count > 0, count=chunk_count)
         return ModelReply(
             text=reply_text,
@@ -1560,16 +1637,31 @@ class GeminiProtocol:
             history: list,
             is_last: bool
     ) -> dict:
+        # 末轮保留 tools 并通过 functionCallingConfig.mode=NONE 禁调，
+        # 在末条 user parts 尾部追加禁搜说明以保护 systemInstruction 与前缀缓存。
         payload: dict = {
-            "systemInstruction": {
-                "parts": [{
-                    "text": system_prompt if not is_last else system_prompt + SEARCH_EXHAUSTED_SUFFIX
-                }]
-            },
+            "systemInstruction": {"parts": [{"text": system_prompt}]},
             "contents": history,
+            "tools": [_build_search_tool_spec("gemini")],
         }
-        if not is_last:
-            payload["tools"] = [_build_search_tool_spec("gemini")]
+        if is_last:
+            payload["toolConfig"] = {"functionCallingConfig": {"mode": "NONE"}}
+            if (
+                    history
+                    and isinstance(history[-1], dict)
+                    and history[-1].get("role") == "user"
+                    and isinstance(history[-1].get("parts"), list)
+            ):
+                last_turn = dict(history[-1])
+                last_turn["parts"] = [
+                    *history[-1]["parts"],
+                    {"text": SEARCH_EXHAUSTED_SUFFIX.strip()},
+                ]
+                payload["contents"] = [*history[:-1], last_turn]
+            else:
+                payload["systemInstruction"] = {
+                    "parts": [{"text": system_prompt + SEARCH_EXHAUSTED_SUFFIX}]
+                }
         return payload
 
 
@@ -1686,16 +1778,27 @@ async def validate_configuration():
             logger.warning(f"[AI Chat] 模型 {model_key!r} 使用未知 api_type={api_type!r}")
 
     if ENABLE_THIRD_SEARCH:
+        if MAX_SEARCH_ROUNDS <= 0:
+            logger.warning(
+                f"[AI Chat] 已开启第三方搜索但 MAX_SEARCH_ROUNDS={MAX_SEARCH_ROUNDS}，第三方搜索将不会生效"
+            )
         if THIRD_SEARCH_PROVIDER not in SEARCH_PROVIDERS:
             logger.warning(
                 f"[AI Chat] THIRD_SEARCH_PROVIDER={THIRD_SEARCH_PROVIDER!r} 未注册"
             )
         else:
             search_cfg = THIRD_SEARCH_CONFIGS.get(THIRD_SEARCH_PROVIDER)
-            if not isinstance(search_cfg, dict) or not search_cfg.get("api_key"):
+            if not _has_api_key(search_cfg):
                 logger.warning(
                     f"[AI Chat] 第三方搜索 {THIRD_SEARCH_PROVIDER!r} 缺少配置或 api_key"
                 )
+            elif "default_count" in search_cfg:
+                dc = search_cfg["default_count"]
+                if isinstance(dc, bool) or not isinstance(dc, int) or not (1 <= dc <= 50):
+                    logger.warning(
+                        f"[AI Chat] 第三方搜索 {THIRD_SEARCH_PROVIDER!r} 的 default_count={dc!r} "
+                        "无效，运行时将回退到安全默认值"
+                    )
 
 
 def _connect_db():
@@ -1768,18 +1871,34 @@ async def init_db():
     logger.info("[AI Chat] 数据库初始化完成")
 
 
-async def insert_message_to_db(msg_id, group_id, timestamp, user_id, qq_nickname, group_nickname, content):
-    if not content or group_id not in ALLOWED_GROUPS:
-        return
+async def insert_messages_batch(group_id: int, records: list[tuple]) -> int:
+    """在单事务内批量写入聊天记录及用户信息，返回成功写入的条数，异常只记日志。"""
+    if group_id not in ALLOWED_GROUPS:
+        return 0
+    valid_records = [rec for rec in records if rec[5]]
+    if not valid_records:
+        return 0
 
     table_name = f"group_{group_id}"
+    chat_rows = [
+        (str(msg_id), int(timestamp), str(user_id), content)
+        for msg_id, timestamp, user_id, _qq, _grp, content in valid_records
+    ]
+    user_rows = [
+        (str(user_id), qq_nickname, int(timestamp))
+        for _mid, timestamp, user_id, qq_nickname, _grp, _content in valid_records
+    ]
+    group_user_rows = [
+        (str(user_id), int(group_id), group_nickname, int(timestamp))
+        for _mid, timestamp, user_id, _qq, group_nickname, _content in valid_records
+    ]
     try:
         async with _connect_db() as db:
-            await db.execute(
+            await db.executemany(
                 f'INSERT OR IGNORE INTO "{table_name}" (message_id, timestamp, user_id, content) VALUES (?, ?, ?, ?)',
-                (str(msg_id), int(timestamp), str(user_id), content)
+                chat_rows,
             )
-            await db.execute(
+            await db.executemany(
                 '''
                 INSERT INTO "user_info" (user_id, qq_nickname, last_global_speak_time)
                 VALUES (?, ?, ?)
@@ -1787,9 +1906,9 @@ async def insert_message_to_db(msg_id, group_id, timestamp, user_id, qq_nickname
                     qq_nickname=excluded.qq_nickname,
                     last_global_speak_time=excluded.last_global_speak_time
                 ''',
-                (str(user_id), qq_nickname, int(timestamp))
+                user_rows,
             )
-            await db.execute(
+            await db.executemany(
                 '''
                 INSERT INTO "user_group_info" (user_id, group_id, group_nickname, last_group_speak_time)
                 VALUES (?, ?, ?, ?)
@@ -1797,11 +1916,22 @@ async def insert_message_to_db(msg_id, group_id, timestamp, user_id, qq_nickname
                     group_nickname=excluded.group_nickname,
                     last_group_speak_time=excluded.last_group_speak_time
                 ''',
-                (str(user_id), int(group_id), group_nickname, int(timestamp))
+                group_user_rows,
             )
             await db.commit()
+        return len(valid_records)
     except Exception as e:
         logger.exception(f"[AI Chat] 数据库错误，异步写入失败: {e}")
+        return 0
+
+
+async def insert_message_to_db(msg_id, group_id, timestamp, user_id, qq_nickname, group_nickname, content):
+    if not content or group_id not in ALLOWED_GROUPS:
+        return
+    await insert_messages_batch(
+        group_id,
+        [(msg_id, timestamp, user_id, qq_nickname, group_nickname, content)],
+    )
 
 
 async def insert_reply_stats(
@@ -1938,7 +2068,7 @@ async def _load_user_display_map(group_id: int) -> dict:
     return user_display_map
 
 
-def _format_history_text(rows: list, user_display_map: dict) -> str:
+def _format_history_lines(rows: list, user_display_map: dict) -> list[str]:
     def convert_reply_time(match):
         dt_str = datetime.datetime.fromtimestamp(int(match.group(1))).strftime("%m-%d %H:%M:%S")
         speaker = user_display_map.get(match.group(2), match.group(2))
@@ -1959,7 +2089,11 @@ def _format_history_text(rows: list, user_display_map: dict) -> str:
         )
         text_content = re.sub(r'\[@(\d+)\]', convert_at, text_content)
         history_lines.append(f"[{msg_time}] {display_name}: {text_content}")
-    return "\n".join(history_lines)
+    return history_lines
+
+
+def _format_history_text(rows: list, user_display_map: dict) -> str:
+    return "\n".join(_format_history_lines(rows, user_display_map))
 
 
 def _format_reply_prefix(
@@ -2002,52 +2136,58 @@ async def get_dynamic_history_length(
     """根据近期消息密度决定新对话的历史提取条数（固定算法查 2 小时，AI 决策查 6 小时）。"""
     table_name = f"group_{group_id}"
     now_ts = int(datetime.datetime.now().timestamp())
-    lookback_seconds = 21600 if ENABLE_AI_HISTORY_DECISION else 7200
-    rows = []
+
+    # 分支 1（2 小时两桶）与分支 2（6 小时六桶）共用一次覆盖索引单行聚合，无排序与全量行拉取
+    if not ENABLE_AI_HISTORY_DECISION:
+        cutoff_1h, cutoff_2h = now_ts - 3600, now_ts - 7200
+        sql = (
+            f'SELECT COUNT(*), '
+            f'COALESCE(SUM(CASE WHEN timestamp >= ? THEN 1 ELSE 0 END), 0), '
+            f'COALESCE(SUM(CASE WHEN timestamp < ? THEN 1 ELSE 0 END), 0) '
+            f'FROM "{table_name}" WHERE timestamp > ?'
+        )
+        params: tuple = (cutoff_1h, cutoff_1h, cutoff_2h)
+    else:
+        t10m, t30m, t1h = now_ts - 600, now_ts - 1800, now_ts - 3600
+        t2h, t4h, t6h = now_ts - 7200, now_ts - 14400, now_ts - 21600
+        sql = (
+            f'SELECT COUNT(*), '
+            f'COALESCE(SUM(CASE WHEN timestamp >= ? THEN 1 ELSE 0 END), 0), '
+            f'COALESCE(SUM(CASE WHEN timestamp < ? AND timestamp >= ? THEN 1 ELSE 0 END), 0), '
+            f'COALESCE(SUM(CASE WHEN timestamp < ? AND timestamp >= ? THEN 1 ELSE 0 END), 0), '
+            f'COALESCE(SUM(CASE WHEN timestamp < ? AND timestamp >= ? THEN 1 ELSE 0 END), 0), '
+            f'COALESCE(SUM(CASE WHEN timestamp < ? AND timestamp >= ? THEN 1 ELSE 0 END), 0), '
+            f'COALESCE(SUM(CASE WHEN timestamp < ? THEN 1 ELSE 0 END), 0) '
+            f'FROM "{table_name}" WHERE timestamp > ?'
+        )
+        params = (t10m, t10m, t30m, t30m, t1h, t1h, t2h, t2h, t4h, t4h, t6h)
+
     try:
         async with _connect_db() as db:
-            async with db.execute(
-                    f'SELECT timestamp FROM "{table_name}" WHERE timestamp > ? ORDER BY timestamp DESC, rowid DESC',
-                    (now_ts - lookback_seconds,)
-            ) as cursor:
-                rows = await cursor.fetchall()
+            async with db.execute(sql, params) as cursor:
+                counts = await cursor.fetchone()
     except Exception as e:
         logger.exception(f"[AI Chat] 数据库查询异常 {e}")
-        rows = []
-
-    if not rows:
         return HISTORY_DEFAULT_LIMIT
 
-    # 分支 1：固定算法决策
+    if not counts or not counts[0]:
+        return HISTORY_DEFAULT_LIMIT
+
     if not ENABLE_AI_HISTORY_DECISION:
-        count_0_to_1h = sum(1 for (ts,) in rows if now_ts - ts <= 3600)
-        count_1_to_2h = sum(1 for (ts,) in rows if 3600 < now_ts - ts <= 7200)
+        _, count_0_to_1h, count_1_to_2h = counts
         calculated_num = count_0_to_1h + int(count_1_to_2h * random.uniform(0.5, 1.0))
         return max(HISTORY_MIN_LIMIT, min(HISTORY_MAX_LIMIT, calculated_num))
 
-    # 分支 2：前置 AI 动态决策
+    _, c10m, c30m, c1h, c2h, c4h, c6h = counts
+
     stats = {
-        "最近10分钟": 0,
-        "10-30分钟前": 0,
-        "30-60分钟前": 0,
-        "1-2小时前": 0,
-        "2-4小时前": 0,
-        "4-6小时前": 0,
+        "最近10分钟": c10m,
+        "10-30分钟前": c30m,
+        "30-60分钟前": c1h,
+        "1-2小时前": c2h,
+        "2-4小时前": c4h,
+        "4-6小时前": c6h,
     }
-    for (ts,) in rows:
-        diff = now_ts - ts
-        if diff <= 600:
-            stats["最近10分钟"] += 1
-        elif diff <= 1800:
-            stats["10-30分钟前"] += 1
-        elif diff <= 3600:
-            stats["30-60分钟前"] += 1
-        elif diff <= 7200:
-            stats["1-2小时前"] += 1
-        elif diff <= 14400:
-            stats["2-4小时前"] += 1
-        else:
-            stats["4-6小时前"] += 1
 
     stats_text = ", ".join(f"{k}: {v}条" for k, v in stats.items())
     current_message_text = current_message.strip() or "（无可用的富文本内容）"
@@ -2165,7 +2305,7 @@ class OneBotMessageParser:
             file_sep: str = ": "
     ) -> str:
         if seg_type == "text":
-            return seg_data.get("text", "")
+            return str(seg_data.get("text") or "")
         if seg_type in ("face", "mface", "bface"):
             return str(seg_data.get("summary") or "").strip() or "[表情包]"
         if seg_type == "file":
@@ -2371,6 +2511,9 @@ def _detect_image_format(header: bytes) -> tuple[str | None, str | None]:
     return None, None
 
 
+MAX_VISUAL_FILE_BYTES = 20 * 1024 * 1024  # 单张视觉附件读取上限（20 MB）
+
+
 async def resolve_visual_attachment(
         bot: Bot,
         attachment: VisualAttachment,
@@ -2397,13 +2540,25 @@ async def resolve_visual_attachment(
         raw_path = Path(file_path_str)
         file_path = (Path(IMAGE_BASE_DIR) / raw_path.name) if IMAGE_BASE_DIR else raw_path
 
-        for _ in range(max_retries):
-            if file_path.exists() and file_path.is_file() and file_path.stat().st_size > 0:
-                break
-            await asyncio.sleep(wait_time)
+        file_size = 0
+        for attempt in range(max_retries):
+            if file_path.exists() and file_path.is_file():
+                file_size = file_path.stat().st_size
+                if file_size > 0:
+                    break
+            if attempt < max_retries - 1:
+                await asyncio.sleep(wait_time)
         else:
             logger.warning(f"[AI Chat] 等待本地图片落地超时，预期路径: {file_path}")
             return unavailable
+
+        if file_size > MAX_VISUAL_FILE_BYTES:
+            logger.warning(
+                f"[AI Chat] 图片体积超过上限（{file_size} > {MAX_VISUAL_FILE_BYTES}），跳过发送: {file_path}"
+            )
+            return ResolvedVisual(
+                placeholder=_append_visual_notice(attachment.placeholder, "图片体积过大")
+            )
 
         loop = asyncio.get_running_loop()
 
@@ -2464,7 +2619,7 @@ async def send_and_save(
         )
     except asyncio.TimeoutError:
         if last_error:
-            reason = str(last_error[0])
+            reason = str(last_error[0]).strip() or type(last_error[0]).__name__
         logger.warning(f"[AI Chat] 消息发送失败，原因：{reason}")
         send_result = None
 
@@ -2574,30 +2729,47 @@ class ChatService:
             qq_nickname: str,
             group_nickname: str,
             model_visuals: list[ResolvedVisual]
-    ) -> tuple[str, str, list]:
+    ) -> tuple[str, str, list, bool]:
         current_time = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         user_name = _format_display_name(qq_nickname, group_nickname)
 
+        # 按群加锁串行化会话快照更新，防止同群并发请求读同一水印导致历史重复或水印回退
         sess = _get_group_session(event.group_id)
-        rows = None
-        extended = False
-        if sess.can_extend():
-            delta_rows = await _load_rows_after(
-                event.group_id, event.message_id, sess.watermark_rowid
-            )
-            if len(sess.base_rows) + len(delta_rows) <= SESSION_MAX_HISTORY:
-                rows = sess.base_rows + delta_rows
-                extended = True
+        async with sess.lock:
+            rows = None
+            extended = False
+            delta_rows: list = []
+            if sess.can_extend():
+                delta_rows = await _load_rows_after(
+                    event.group_id, event.message_id, sess.watermark_rowid
+                )
+                if len(sess.base_rows) + len(delta_rows) <= SESSION_MAX_HISTORY:
+                    rows = sess.base_rows + delta_rows
+                    extended = True
 
-        if rows is None:
-            dynamic_limit = await get_dynamic_history_length(
-                event.group_id, current_message=user_input
-            )
-            rows = await _load_history_rows(event.group_id, event.message_id, dynamic_limit)
-        sess.commit(rows, extended=extended)
+            if rows is None:
+                dynamic_limit = await get_dynamic_history_length(
+                    event.group_id, current_message=user_input
+                )
+                rows = await _load_history_rows(event.group_id, event.message_id, dynamic_limit)
 
-        user_display_map = await _load_user_display_map(event.group_id)
-        history_text = _format_history_text(rows, user_display_map)
+            # 延续会话时只格式化新增增量行，保持已固定的基础历史逐字节稳定以命中上游 KV 缓存
+            if extended and len(sess.formatted_lines) == len(sess.base_rows):
+                if delta_rows:
+                    user_display_map = await _load_user_display_map(event.group_id)
+                    formatted_lines = sess.formatted_lines + _format_history_lines(
+                        delta_rows, user_display_map
+                    )
+                else:
+                    formatted_lines = list(sess.formatted_lines)
+            elif rows:
+                user_display_map = await _load_user_display_map(event.group_id)
+                formatted_lines = _format_history_lines(rows, user_display_map)
+            else:
+                formatted_lines = []
+
+            sess.commit(rows, formatted_lines=formatted_lines)
+            history_text = "\n".join(formatted_lines)
 
         try:
             bot_member = await bot.get_group_member_info(
@@ -2634,7 +2806,7 @@ class ChatService:
                 f"{user_input}\n"
             )
 
-        return system_prompt, final_prompt, rows
+        return system_prompt, final_prompt, rows, extended
 
     @staticmethod
     def build_model_request(
@@ -2693,11 +2865,14 @@ class ChatService:
             qq_nickname: str,
             group_nickname: str
     ) -> ChatCompletion:
+        if selection.api_type not in PROTOCOLS:
+            raise UnsupportedAPITypeError(selection.api_type)
+
         start_time = time.monotonic()
         resolved_visuals = await self.resolve_visuals(bot, visual_attachments)
         user_input = self.apply_visual_placeholders(user_input, resolved_visuals)
         model_visuals = [visual for visual in resolved_visuals if visual.sendable]
-        system_prompt, final_prompt, rows = await self.build_prompts(
+        system_prompt, final_prompt, rows, is_cache_extended = await self.build_prompts(
             bot, event, selection, user_input, qq_nickname, group_nickname, model_visuals
         )
         request = self.build_model_request(
@@ -2715,7 +2890,7 @@ class ChatService:
             history_count=len(rows),
             image_count=len(model_visuals),
             duration_ms=duration_ms,
-            is_cache_extended=_get_group_session(event.group_id).last_extended,
+            is_cache_extended=is_cache_extended,
         )
 
 
@@ -2761,7 +2936,7 @@ async def sync_history_on_startup(bot: Bot):
             res = await bot.get_group_msg_history(group_id=group_id)
             messages = res.get("messages", []) if isinstance(res, dict) else res
 
-            success_count = 0
+            batch_records = []
             for msg in messages:
                 try:
                     msg_id = msg.get("message_id")
@@ -2775,14 +2950,14 @@ async def sync_history_on_startup(bot: Bot):
                     if msg_id and content:
                         if user_id == str(bot.self_id) and _is_quick_ack_content(content):
                             continue
-                        await insert_message_to_db(
-                            msg_id, group_id, timestamp, user_id, qq_nickname, group_nickname, content
-                        )
-                        success_count += 1
+                        batch_records.append((
+                            msg_id, timestamp, user_id, qq_nickname, group_nickname, content
+                        ))
                 except Exception as inner_e:
                     logger.exception(f"[AI Chat] 解析单条历史消息失败: {inner_e}")
                     continue
 
+            success_count = await insert_messages_batch(group_id, batch_records)
             logger.info(f"[AI Chat] 群 {group_id} 启动历史同步完成，成功处理 {success_count} 条记录。")
         except Exception as e:
             logger.exception(f"[AI Chat] 群 {group_id} 抓取历史记录接口请求失败: {e}")

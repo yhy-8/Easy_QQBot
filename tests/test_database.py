@@ -88,6 +88,16 @@ def test_insert_swallows_db_errors(monkeypatch, temp_db, logger):
     monkeypatch.setattr(aiosqlite, "connect", real_connect)
 
 
+def test_insert_messages_batch_handles_empty_and_non_whitelist(temp_db):
+    assert run(ea.insert_messages_batch(99999, [("m1", 100, "u1", "q", "g", "hi")])) == 0
+    assert run(ea.insert_messages_batch(GROUP, [("m1", 100, "u1", "q", "g", "")])) == 0
+    assert run(ea.insert_messages_batch(GROUP, [
+        ("m1", 100, "u1", "q1", "g1", "一"),
+        ("m2", 101, "u2", "q2", "g2", "二"),
+    ])) == 2
+    assert run(_fetchall(f'SELECT content FROM "group_{GROUP}" ORDER BY rowid')) == [("一",), ("二",)]
+
+
 # --------------------------------------------------------------------------
 # insert_reply_stats
 # --------------------------------------------------------------------------

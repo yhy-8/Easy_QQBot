@@ -40,6 +40,7 @@ def test_string_input_strips():
 def test_text_and_empty_segments_are_joined():
     message = [
         {"type": "text", "data": {"text": "a"}},
+        {"type": "text", "data": {"text": None}},
         {"type": "", "data": {}},
         MessageSegment.text("b"),
     ]

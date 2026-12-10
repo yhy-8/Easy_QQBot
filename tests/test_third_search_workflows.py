@@ -118,7 +118,15 @@ def test_openai_multi_round_and_last_round_exhausted(monkeypatch, fake_session, 
     _run_loop(ea.OpenAIProtocol, session, _openai_initial([_call()]))
     payload = session.requests[0]["json"]
     assert "tools" not in payload
-    assert payload["messages"][0]["content"] == "SYS" + ea.SEARCH_EXHAUSTED_SUFFIX
+    assert payload["messages"][0]["content"] == "SYS"  # 保护前缀 KV 缓存不改 system
+    assert payload["messages"][-1]["role"] == "tool"
+    assert payload["messages"][-1]["content"].endswith(ea.SEARCH_EXHAUSTED_SUFFIX)
+
+    # 非标准历史回退：若末尾非 tool 消息则仍回退写到 system
+    fallback_payload = ea.OpenAIProtocol.build_followup_payload(
+        "mid", "SYS", [{"role": "system", "content": "SYS"}, {"role": "user", "content": "u"}], True
+    )
+    assert fallback_payload["messages"][0]["content"] == "SYS" + ea.SEARCH_EXHAUSTED_SUFFIX
 
     # 末轮仍吐 tool_calls → 正文为空串
     session = fake_session([_openai_initial([_call("c9")])])
@@ -220,12 +228,21 @@ def test_anthropic_errors_last_round_and_multi_round(monkeypatch, fake_session, 
         assert expected in session.requests[0]["json"]["messages"][2]["content"][0]["content"]
     assert mock_search == []
 
-    # 末轮移除 tools 并追加后缀
+    # 末轮保留 tools 并设置 tool_choice=none，system 保持稳定，在末条 user 尾部追加禁搜说明
     t1 = [{"type": "tool_use", "id": "t", "name": "web_search", "input": {"query": "q"}}]
     session = fake_session([_anthropic_text("done")])
     _run_loop(ea.AnthropicProtocol, session, _anthropic_initial(t1))
-    assert session.requests[0]["json"]["system"] == "SYS" + ea.SEARCH_EXHAUSTED_SUFFIX
-    assert "tools" not in session.requests[0]["json"]
+    last_payload = session.requests[0]["json"]
+    assert last_payload["system"] == "SYS"
+    assert "tools" in last_payload
+    assert last_payload["tool_choice"] == {"type": "none"}
+    assert last_payload["messages"][-1]["content"][-1] == {
+        "type": "text", "text": ea.SEARCH_EXHAUSTED_SUFFIX.strip(),
+    }
+
+    # 非标准历史回退到 system 追加
+    fb = ea.AnthropicProtocol.build_followup_payload("mid", "SYS", [{"role": "assistant", "content": []}], True)
+    assert fb["system"] == "SYS" + ea.SEARCH_EXHAUSTED_SUFFIX
 
     # 多轮累计
     monkeypatch.setattr(ea, "MAX_SEARCH_ROUNDS", 3)
@@ -282,14 +299,20 @@ def test_gemini_errors_missing_id_last_round_and_multi_round(monkeypatch, fake_s
         assert expected in fn["response"]["error"]
     assert mock_search == []
 
-    # 无 call_id 时不写 id，且末轮加后缀、移除 tools
+    # 无 call_id 时不写 id；末轮保留 tools + functionCallingConfig.mode=NONE 并在末条 user parts 尾部追加说明
     p1 = [{"functionCall": {"name": "web_search", "args": {"query": "q"}}}]
     session = fake_session([_gemini_text("done")])
     _run_loop(ea.GeminiProtocol, session, _gemini_initial(p1))
     payload = session.requests[0]["json"]
     assert "id" not in payload["contents"][2]["parts"][0]["functionResponse"]
-    assert payload["systemInstruction"]["parts"][0]["text"] == "SYS" + ea.SEARCH_EXHAUSTED_SUFFIX
-    assert "tools" not in payload
+    assert payload["systemInstruction"]["parts"][0]["text"] == "SYS"
+    assert "tools" in payload
+    assert payload["toolConfig"] == {"functionCallingConfig": {"mode": "NONE"}}
+    assert payload["contents"][-1]["parts"][-1] == {"text": ea.SEARCH_EXHAUSTED_SUFFIX.strip()}
+
+    # 非标准历史回退到 systemInstruction 追加
+    fb = ea.GeminiProtocol.build_followup_payload("mid", "SYS", [{"role": "model", "parts": []}], True)
+    assert fb["systemInstruction"]["parts"][0]["text"] == "SYS" + ea.SEARCH_EXHAUSTED_SUFFIX
 
     # 多轮累计
     monkeypatch.setattr(ea, "MAX_SEARCH_ROUNDS", 3)

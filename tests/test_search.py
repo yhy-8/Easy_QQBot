@@ -57,6 +57,7 @@ def _bocha_payload(results):
 
 def test_bocha_early_rejects():
     assert run(ea.BochaSearchProvider.search({"api_key": ""}, "q")) == ("", 0, False)
+    assert run(ea.BochaSearchProvider.search({"api_key": "   "}, "q")) == ("", 0, False)
     assert run(ea.BochaSearchProvider.search(BOCHA_CFG, "")) == ("", 0, False)
     assert run(ea.BochaSearchProvider.search(BOCHA_CFG, "q", freshness="bogus")) == ("", 0, False)
 
@@ -128,6 +129,14 @@ def test_bocha_count_summary_and_optional_fields(fake_session):
     assert session.requests[0]["json"]["include"] == "qq.com"
     assert session.requests[0]["json"]["exclude"] == "weibo.com"
 
+    # 配置中 default_count 非法或越界时自动钳位/回退，不原样透传
+    for bad_default, expected in [(999, 50), (0, 1), ("bad", 25), (True, 25), (None, 25)]:
+        cfg = dict(BOCHA_CFG, default_count=bad_default)
+        session = fake_session([FakeResponse(200, _bocha_payload([]))])
+        run(ea.BochaSearchProvider.search(cfg, "q", count="invalid"))
+        assert session.requests[0]["json"]["count"] == expected
+        assert f"默认 {expected}" in ea.BochaSearchProvider.tool_parameters(cfg)["properties"]["count"]["description"]
+
 
 @pytest.mark.parametrize(
     "args",
@@ -142,8 +151,23 @@ def test_bocha_tool_call_bad_freshness_and_empty_states(fake_session):
     text, count = run(ea.BochaSearchProvider.run_tool_call({"query": "q", "freshness": "nope"}, BOCHA_CFG))
     assert count == 0 and "freshness 参数无效" in text
 
-    fake_session([FakeResponse(200, _bocha_payload([]))])
-    assert run(ea.BochaSearchProvider.run_tool_call({"query": "q"}, BOCHA_CFG)) == ("搜索无结果", 0)
+    # 完整参数透传及 None 可选参数宽容处理
+    session = fake_session([FakeResponse(200, _bocha_payload([{"name": "标题", "url": "https://a"}]))])
+    text, count = run(ea.BochaSearchProvider.run_tool_call({
+        "query": " 关键词 ", "include": " qq.com ", "exclude": " weibo.com ",
+        "freshness": "oneWeek", "count": 5, "summary": False,
+    }, BOCHA_CFG))
+    assert count == 1 and "标题" in text
+    assert session.requests[0]["json"] == {
+        "query": "关键词", "freshness": "oneWeek", "summary": False,
+        "count": 5, "include": "qq.com", "exclude": "weibo.com",
+    }
+
+    session = fake_session([FakeResponse(200, _bocha_payload([]))])
+    assert run(ea.BochaSearchProvider.run_tool_call({
+        "query": "q", "include": None, "exclude": None, "freshness": None,
+    }, BOCHA_CFG)) == ("搜索无结果", 0)
+    assert session.requests[0]["json"]["freshness"] == "noLimit"
 
     fake_session([FakeResponse(500, text="err")])
     assert run(ea.BochaSearchProvider.run_tool_call({"query": "q"}, BOCHA_CFG)) == ("搜索失败", 0)
@@ -154,17 +178,20 @@ def test_bocha_tool_call_bad_freshness_and_empty_states(fake_session):
 # --------------------------------------------------------------------------
 def test_deepseek_early_rejects():
     assert run(ea.DeepSeekSearchProvider.search({"api_key": ""}, "q")) == ("", 0, False)
+    assert run(ea.DeepSeekSearchProvider.search({"api_key": "  "}, "q")) == ("", 0, False)
     assert run(ea.DeepSeekSearchProvider.search(DEEPSEEK_CFG, "")) == ("", 0, False)
     assert run(ea.DeepSeekSearchProvider.search(DEEPSEEK_CFG, "x" * 129)) == ("", 0, False)
 
 
-def test_deepseek_formats_results_with_summary_and_content(fake_session):
+def test_deepseek_formats_results_with_summary_and_content(fake_session, monkeypatch):
     cfg = dict(DEEPSEEK_CFG, localization="北京")
     payload = {
         "results": [
             {
                 "title": "DS V4 发布",
                 "url": "https://deepseek.com/v4",
+                "site_name": "DeepSeek 官网",
+                "date": "2026-06-01T00:00:00+00:00",
                 "snippet": "简短摘要",
                 "summary": "详细概要内容",
                 "content": "完整正文内容",
@@ -180,6 +207,8 @@ def test_deepseek_formats_results_with_summary_and_content(fake_session):
     ))
     assert ok is True and count == 2
     assert "1. 标题：DS V4 发布" in text
+    assert "   来源：DeepSeek 官网" in text
+    assert "   时间：2026-06-01T00:00:00+00:00" in text
     assert "   全文概要：详细概要内容" in text
     assert "   网页正文：完整正文内容" in text
 
@@ -190,6 +219,18 @@ def test_deepseek_formats_results_with_summary_and_content(fake_session):
     assert req["json"]["need_content"] is True
     assert req["json"]["localization"] == "北京"
     assert len(req["json"]["ori_question"]) == 128
+
+    # 超长正文与总长度截断保护
+    monkeypatch.setattr(ea, "SEARCH_CONTENT_MAX_CHARS", 20)
+    monkeypatch.setattr(ea, "SEARCH_TOTAL_MAX_CHARS", 90)
+    fake_session([FakeResponse(200, {"results": [
+        {"title": "T1", "url": "https://a", "content": "正" * 100},
+        {"title": "T2", "url": "https://b", "content": "文" * 100},
+    ]})])
+    truncated_text, cnt, ok = run(ea.DeepSeekSearchProvider.search(cfg, "q", need_content=True))
+    assert ok is True and cnt == 2
+    assert "已截断" in truncated_text
+    assert len(truncated_text) < 120
 
 
 def test_deepseek_empty_and_error_responses(fake_session):
@@ -213,16 +254,23 @@ def test_deepseek_tool_call_validation_and_dispatch(fake_session, monkeypatch):
     text, count = run(ea.DeepSeekSearchProvider.run_tool_call({"query": "q", "ori_question": 123}, DEEPSEEK_CFG))
     assert count == 0 and "ori_question" in text
 
-    # 通过统一分发入口命中 DeepSeekSearchProvider
+    # 通过统一分发入口命中 DeepSeekSearchProvider 并验证完整参数透传
     monkeypatch.setattr(ea, "ENABLE_THIRD_SEARCH", True)
     monkeypatch.setattr(ea, "THIRD_SEARCH_PROVIDER", "deepseek")
     monkeypatch.setattr(ea, "THIRD_SEARCH_CONFIGS", {"deepseek": DEEPSEEK_CFG})
     monkeypatch.setattr(ea, "MAX_SEARCH_ROUNDS", 3)
-    fake_session([FakeResponse(200, {"results": [{"title": "命中", "url": "https://x", "snippet": "s"}]})])
-    text, count = run(ea._dispatch_web_search({"query": "测试"}))
+    session = fake_session([FakeResponse(200, {"results": [{"title": "命中", "url": "https://x", "snippet": "s"}]})])
+    text, count = run(ea._dispatch_web_search({
+        "query": " 测试 ", "count": 4, "ori_question": " 原始问题 ", "need_content": True,
+    }))
     assert count == 1 and "命中" in text
+    assert session.requests[0]["json"] == {
+        "query": "测试", "count": 4, "ori_question": "原始问题", "need_content": True,
+    }
 
-    # 未启用时分发返回提示且不发请求
+    # 未启用或纯空格 api_key 时分发返回提示且不发请求
+    monkeypatch.setattr(ea, "THIRD_SEARCH_CONFIGS", {"deepseek": {"api_key": "   "}})
+    assert run(ea._dispatch_web_search({"query": "测试"}))[0] == "当前未配置可用的第三方搜索服务"
     monkeypatch.setattr(ea, "ENABLE_THIRD_SEARCH", False)
     text, count = run(ea._dispatch_web_search({"query": "测试"}))
     assert count == 0 and "未配置" in text
@@ -238,3 +286,7 @@ def test_build_search_tool_spec_adapts_provider_and_protocol(monkeypatch):
     assert openai_spec["function"]["name"] == "web_search"
     assert "ori_question" in anth_spec["input_schema"]["properties"]
     assert "need_content" in gem_spec["functionDeclarations"][0]["parameters"]["properties"]
+
+    # 配置异常为非 dict 时也能安全生成默认工具声明
+    monkeypatch.setattr(ea, "THIRD_SEARCH_CONFIGS", {"deepseek": "corrupted"})
+    assert ea._build_search_tool_spec("openai")["function"]["name"] == "web_search"

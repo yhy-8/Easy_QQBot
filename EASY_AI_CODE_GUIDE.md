@@ -51,7 +51,7 @@ easy_ai.py
 ├─ HTTP 生命周期、配置检查与数据库
 │  ├─ driver / _http_session / init_http_session() / close_http_session() / get_http_session()
 │  ├─ validate_configuration()
-│  ├─ _connect_db() / init_db() / insert_messages_batch() / insert_message_to_db() / insert_reply_stats()
+│  ├─ MESSAGE_DEDUP_WINDOW / _connect_db() / init_db() / insert_messages_batch() / insert_message_to_db() / insert_reply_stats()
 │  └─ _load_history_rows() / _load_rows_after() / _load_user_display_map()
 │     / _format_history_lines() / _format_history_text() / _format_reply_prefix()
 ├─ 动态历史条数与连续对话会话
@@ -87,7 +87,7 @@ NoneBot 生命周期与事件
 │  ├─ is_message_to_bot() 为真 → 返回（交由 chat_handler 写入，不重复落库）
 │  └─ parse_message_content() → insert_message_to_db()
 └─ 针对机器人的群消息：handle_ai_chat()（rule=is_message_to_bot, priority=50, block=True）
-   ├─ 校验群聊与白名单 → 立即将用户触发消息写入数据库
+   ├─ 校验白名单 → 立即将用户触发消息写入数据库
    ├─ 检查是否存在手动 @ 机器人的消息段（has_at）；不存在则直接 finish()
    ├─ select_model()：按纯文本前缀选模型与严肃/随性模式
    ├─ extract_ai_content()：解析富文本与视觉附件，仅从顶层首个非空 text 段去除模型前缀
@@ -119,14 +119,14 @@ NoneBot 生命周期与事件
 |---|---|---|
 | `user_info` | `PRIMARY KEY (user_id)` | QQ 昵称、全局最后发言时间戳 |
 | `user_group_info` | `PRIMARY KEY (user_id, group_id)` | 群名片、该群最后发言时间戳 |
-| `group_{group_id}` | `UNIQUE (message_id)`、`idx_group_{id}_timestamp` | 白名单群每条消息（表名仅来源于白名单群号） |
+| `group_{group_id}` | `PRIMARY KEY (id)`、`idx_group_{id}_timestamp`、`idx_group_{id}_dedup (message_id, user_id, timestamp)` | 白名单群每条消息（表名仅来源于白名单群号） |
 | `reply_stats` | `PRIMARY KEY (id)`、`idx_reply_stats_timestamp` | 每次正式 AI 回复一行：时间戳、`bot_id`、`group_id`、`user_id`、`trigger_message_id`、`model_name`、`model_id`、`mode`、`history_count`、`image_count`、`search_count`、`is_cache_extended`、`uncached_input_tokens`、`cached_input_tokens`、`output_tokens`、`duration_ms` |
 
 核心约束：
 
-- **同事务写入**：`insert_messages_batch()` / `insert_message_to_db()` 在同一事务内依次执行 `group_{id}` 的 `INSERT OR IGNORE` 与 `user_info` / `user_group_info` 的 UPSERT；异常只记日志不抛向事件层。启动同步按群单事务批量写入。
+- **同事务写入**：`insert_messages_batch()` / `insert_message_to_db()` 在同一事务内依次执行 `group_{id}` 的窗口去重写入（同 `message_id` 与 `user_id` 在 `MESSAGE_DEDUP_WINDOW` 内跳过重复记录）与 `user_info` / `user_group_info` 的单调时间戳 UPSERT（仅当写入时间戳不小于已有记录时更新）；异常只记日志不抛向事件层。启动同步按群单事务批量写入。
 - **快速回复不入库**：`send_and_save()` 仅在 `is_finish=True` 且拿到 `message_id` 时写库；`sync_history_on_startup()` 同步群史时通过 `_is_quick_ack_content()` 跳过机器人自身发出的快速回复，判断规则直接绑定 `QUICK_ACK_TEMPLATE`。
-- **`rowid` 顺序与上界**：历史查询（`_load_history_rows`）和增量追加（`_load_rows_after`）均以 `rowid` 为顺序和边界，排除当前 `message_id` 且上界限定为当前提问自身的 `rowid`。
+- **`id` 顺序与上界**：历史查询（`_load_history_rows`）和增量追加（`_load_rows_after`）均以自增主键 `id` 为顺序和边界，上界限定为当前提问 `message_id` 对应的最新 `id`（严格小于该 `id`）。
 - **`reply_stats` 口径**：仅记录正式 AI 回复（含第三方搜索多轮累计 Token），不包含前置动态历史模型（`get_dynamic_history_length`）的 Token，也不包含校验拦截或请求失败的调用；写入在 `complete()` 完成后、`send_and_save()` 之前执行，异常只记日志不阻断回复。
 
 ---
@@ -139,8 +139,8 @@ NoneBot 生命周期与事件
 - `handle_ai_chat()` 在消息入库后通过 `has_at` 再次检查是否包含真正手动 `@` 机器人的消息段，纯引用或仅提及昵称的消息在入库后直接结束，不触发 AI 回复。这两层判定配合构成完整的触发逻辑，属于刻意设计。
 
 ### 4.2 会话缓存（`GroupSession`）
-- 每群维护一个进程内 `GroupSession`，包含按群独立的 `asyncio.Lock`、基础历史行 `base_rows`、已格式化历史行 `formatted_lines`、`watermark_rowid` 与 `last_bot_ts`。
-- 当会话处于 `CONTEXT_CACHE_WINDOW` 内且累计历史 `<= SESSION_MAX_HISTORY`（600）时，以增量方式追加 `rowid > watermark_rowid` 的新消息并仅格式化增量行，原有历史前缀保持不变；否则触发 `get_dynamic_history_length()`（经 `idx_group_{id}_timestamp` 索引单行聚合统计，区间 50～300，默认 80）开启新会话。
+- 每群维护一个进程内 `GroupSession`，包含按群独立的 `asyncio.Lock`、基础历史行 `base_rows`、已格式化历史行 `formatted_lines`、`watermark_id` 与 `last_bot_ts`。
+- 当会话处于 `CONTEXT_CACHE_WINDOW` 内且累计历史 `<= SESSION_MAX_HISTORY`（600）时，以增量方式追加 `id > watermark_id` 的新消息并仅格式化增量行，原有历史前缀保持不变；否则触发 `get_dynamic_history_length()`（经 `idx_group_{id}_timestamp` 索引单行聚合统计，区间 50～300，默认 80）开启新会话。
 - `build_prompts()` 在持有 `GroupSession.lock` 期间完成延续判定、历史读取与 `commit()`，并将本轮 `is_cache_extended` 作为返回值直接传递给 `complete()`。
 - 视觉附件提示位于 `final_prompt` 的历史区块之后、当前提问之前，`system_prompt` 与历史区块前缀不随视觉附件变化。
 

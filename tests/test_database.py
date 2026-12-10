@@ -19,8 +19,11 @@ async def _fetchall(sql, params=()):
             return await cursor.fetchall()
 
 
-def _rowid(message_id):
-    rows = run(_fetchall(f'SELECT rowid FROM "group_{GROUP}" WHERE message_id = ?', (str(message_id),)))
+def _row_id(message_id):
+    rows = run(_fetchall(
+        f'SELECT id FROM "group_{GROUP}" WHERE message_id = ? ORDER BY id DESC LIMIT 1',
+        (str(message_id),),
+    ))
     return rows[0][0] if rows else None
 
 
@@ -32,7 +35,16 @@ def test_init_db_creates_tables_and_index(temp_db):
     assert {"user_info", "user_group_info", "reply_stats", f"group_{GROUP}"} <= tables
     indexes = {r[0] for r in run(_fetchall("SELECT name FROM sqlite_master WHERE type='index'"))}
     assert f"idx_group_{GROUP}_timestamp" in indexes
+    assert f"idx_group_{GROUP}_dedup" in indexes
     assert "idx_reply_stats_timestamp" in indexes
+    cols = run(_fetchall(f'PRAGMA table_info("group_{GROUP}")'))
+    assert [(c[1], c[2], c[5]) for c in cols] == [
+        ("id", "INTEGER", 1),
+        ("message_id", "TEXT", 0),
+        ("timestamp", "INTEGER", 0),
+        ("user_id", "TEXT", 0),
+        ("content", "TEXT", 0),
+    ]
 
 
 def test_init_db_is_idempotent(monkeypatch, temp_db):
@@ -55,13 +67,33 @@ def test_insert_writes_chat_and_user_tables(temp_db):
     assert group_user == [("u1", GROUP, "groupcard", 100)]
 
 
-def test_insert_dedupes_by_message_id_but_updates_user(temp_db):
+def test_insert_dedupes_within_window_and_updates_newer_user(temp_db):
     run(ea.insert_message_to_db("m1", GROUP, 100, "u1", "old", "oldcard", "first"))
     run(ea.insert_message_to_db("m1", GROUP, 200, "u1", "new", "newcard", "second"))
     chat = run(_fetchall(f'SELECT content FROM "group_{GROUP}"'))
     assert chat == [("first",)]
     user = run(_fetchall('SELECT qq_nickname, last_global_speak_time FROM "user_info"'))
     assert user == [("new", 200)]
+
+
+def test_insert_allows_same_message_id_outside_window_or_other_user(temp_db):
+    run(ea.insert_message_to_db("m1", GROUP, 100, "u1", "q1", "g1", "old_msg"))
+    run(ea.insert_message_to_db("m1", GROUP, 150, "u2", "q2", "g2", "other_user"))
+    run(ea.insert_message_to_db(
+        "m1", GROUP, 100 + ea.MESSAGE_DEDUP_WINDOW + 1, "u1", "q1", "g1", "new_msg"
+    ))
+    chat = run(_fetchall(f'SELECT content FROM "group_{GROUP}" ORDER BY id'))
+    assert chat == [("old_msg",), ("other_user",), ("new_msg",)]
+
+
+def test_insert_does_not_regress_user_info_on_older_timestamp(temp_db):
+    run(ea.insert_message_to_db("m2", GROUP, 200, "u1", "new_qq", "new_card", "newer"))
+    run(ea.insert_message_to_db("m1", GROUP, 100, "u1", "old_qq", "old_card", "older"))
+    user = run(_fetchall('SELECT qq_nickname, last_global_speak_time FROM "user_info"'))
+    assert user == [("new_qq", 200)]
+    group_user = run(_fetchall(
+        'SELECT group_nickname, last_group_speak_time FROM "user_group_info"'))
+    assert group_user == [("new_card", 200)]
 
 
 @pytest.mark.parametrize("content", ["", None])
@@ -95,7 +127,7 @@ def test_insert_messages_batch_handles_empty_and_non_whitelist(temp_db):
         ("m1", 100, "u1", "q1", "g1", "一"),
         ("m2", 101, "u2", "q2", "g2", "二"),
     ])) == 2
-    assert run(_fetchall(f'SELECT content FROM "group_{GROUP}" ORDER BY rowid')) == [("一",), ("二",)]
+    assert run(_fetchall(f'SELECT content FROM "group_{GROUP}" ORDER BY id')) == [("一",), ("二",)]
 
 
 # --------------------------------------------------------------------------
@@ -157,12 +189,26 @@ def _seed_chain(temp_db, count=5):
             f"m{i}", GROUP, 100 + i, "u1", "qqnick", "groupcard", f"c{i}"))
 
 
-def test_load_history_excludes_current_and_bounds_by_rowid(temp_db):
+def test_load_history_excludes_current_and_bounds_by_id(temp_db):
     _seed_chain(temp_db)
     rows = run(ea._load_history_rows(GROUP, "m4", 10))
     assert [row[3] for row in rows] == ["c1", "c2", "c3"]
-    # 升序：rowid 递增
+    # 升序：id 递增
     assert [row[4] for row in rows] == sorted(row[4] for row in rows)
+
+
+def test_load_history_collided_message_id_uses_latest_id(temp_db):
+    t_old = 100
+    t_new = t_old + ea.MESSAGE_DEDUP_WINDOW + 10
+    run(ea.insert_message_to_db("dup", GROUP, t_old, "u1", "qq", "grp", "old_dup"))
+    run(ea.insert_message_to_db("m2", GROUP, t_new - 2, "u1", "qq", "grp", "recent_1"))
+    run(ea.insert_message_to_db("m3", GROUP, t_new - 1, "u1", "qq", "grp", "recent_2"))
+    run(ea.insert_message_to_db("dup", GROUP, t_new, "u1", "qq", "grp", "current_dup"))
+
+    rows = run(ea._load_history_rows(GROUP, "dup", 10))
+    assert [row[3] for row in rows] == ["old_dup", "recent_1", "recent_2"]
+    after_rows = run(ea._load_rows_after(GROUP, "dup", _row_id("m2")))
+    assert [row[3] for row in after_rows] == ["recent_2"]
 
 
 def test_load_history_respects_limit(temp_db):
@@ -197,14 +243,14 @@ def test_load_history_db_error_returns_empty(monkeypatch, temp_db, logger):
 # --------------------------------------------------------------------------
 def test_load_rows_after_incremental_and_bounded(temp_db):
     _seed_chain(temp_db)
-    watermark = _rowid("m2")
+    watermark = _row_id("m2")
     rows = run(ea._load_rows_after(GROUP, "m5", watermark))
     assert [row[3] for row in rows] == ["c3", "c4"]  # m5 自身排除
 
 
 def test_load_rows_after_empty_when_watermark_is_latest(temp_db):
     _seed_chain(temp_db)
-    rows = run(ea._load_rows_after(GROUP, "m5", _rowid("m4")))
+    rows = run(ea._load_rows_after(GROUP, "m5", _row_id("m4")))
     assert rows == []
 
 
@@ -260,6 +306,13 @@ def test_format_history_text_converts_reply_and_at():
     assert "[引用回复(时间：" in text
     assert "发言人：张三" in text
     assert "[@张三]" in text
+
+
+def test_format_history_text_preserves_invalid_timestamps():
+    raw_reply = "[引用回复(时间：99999999999999999999，发言人：42)]"
+    rows = [_row(99999999999999999999, "a", "a", raw_reply, 1)]
+    text = ea._format_history_text(rows, {"42": "张三"})
+    assert text == f"[99999999999999999999] a: {raw_reply}"
 
 
 # --------------------------------------------------------------------------

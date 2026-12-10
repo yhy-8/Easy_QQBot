@@ -50,11 +50,6 @@ def _chat_completion(text="答案", history=3, images=0, search=None):
 # ==========================================================================
 # handle_ai_chat
 # ==========================================================================
-def test_non_group_message(monkeypatch):
-    with pytest.raises(ea.FinishedException):
-        run(ea.handle_ai_chat(FakeBot(), Event()))
-
-
 def test_non_whitelisted_group_returns(temp_db):
     event = FakeEvent(group_id=99999, message=_at_bot_message())
     # 不应抛 FinishedException，也不应发送／写入

@@ -210,10 +210,12 @@ def test_fallback_also_times_out_is_swallowed(temp_db, monkeypatch, logger):
     assert any("备用提示" in m for _, m in logger.records)
 
 
-def test_save_uses_fallback_identity_when_login_info_fails(temp_db, monkeypatch):
+def test_save_uses_cached_nickname_when_login_info_fails(temp_db, monkeypatch):
+    monkeypatch.setattr(ea, "_bot_nickname", "缓存昵称")
     matcher = ea.chat_handler
     event = FakeEvent(group_id=GROUP)
-    bot = FakeBot()
+    bot = FakeBot(self_id="999")
+    bot.member_info[(GROUP, 999)] = {"nickname": "ignored", "card": "群内名片"}
 
     async def boom():
         raise RuntimeError("no login info")
@@ -222,3 +224,34 @@ def test_save_uses_fallback_identity_when_login_info_fails(temp_db, monkeypatch)
     with pytest.raises(ea.FinishedException):
         run(ea.send_and_save(bot, event, matcher, _formal_msg("正文"), is_finish=True))
     assert len(run(_chat_rows())) == 1
+
+    async def _names():
+        async with aiosqlite.connect(ea.DB_PATH) as db:
+            u = await (await db.execute('SELECT qq_nickname FROM "user_info" WHERE user_id = "999"')).fetchone()
+            ug = await (await db.execute(
+                'SELECT group_nickname FROM "user_group_info" WHERE user_id = "999" AND group_id = ?',
+                (GROUP,),
+            )).fetchone()
+            return u[0], ug[0]
+
+    assert run(_names()) == ("缓存昵称", "群内名片")
+
+
+def test_save_preserves_login_nickname_when_group_member_info_fails(temp_db):
+    matcher = ea.chat_handler
+    event = FakeEvent(group_id=GROUP)
+    bot = FakeBot(self_id="999", nickname="真实QQ昵称")
+    bot.member_info[(GROUP, 999)] = RuntimeError("member api down")
+    with pytest.raises(ea.FinishedException):
+        run(ea.send_and_save(bot, event, matcher, _formal_msg("正文"), is_finish=True))
+
+    async def _names():
+        async with aiosqlite.connect(ea.DB_PATH) as db:
+            u = await (await db.execute('SELECT qq_nickname FROM "user_info" WHERE user_id = "999"')).fetchone()
+            ug = await (await db.execute(
+                'SELECT group_nickname FROM "user_group_info" WHERE user_id = "999" AND group_id = ?',
+                (GROUP,),
+            )).fetchone()
+            return u[0], ug[0]
+
+    assert run(_names()) == ("真实QQ昵称", "真实QQ昵称")

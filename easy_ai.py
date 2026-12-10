@@ -278,7 +278,7 @@ class GroupSession:
     active: bool = False
     base_rows: list = field(default_factory=list)
     formatted_lines: list[str] = field(default_factory=list)
-    watermark_rowid: int = 0
+    watermark_id: int = 0
     last_bot_ts: int = 0
     lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False, compare=False)
 
@@ -297,7 +297,7 @@ class GroupSession:
         self.formatted_lines = list(formatted_lines) if formatted_lines is not None else []
         self.active = True
         if rows:
-            self.watermark_rowid = rows[-1][4]
+            self.watermark_id = rows[-1][4]
         self.last_bot_ts = int(datetime.datetime.now().timestamp())
 
 
@@ -1801,6 +1801,9 @@ async def validate_configuration():
                     )
 
 
+MESSAGE_DEDUP_WINDOW = 3600  # 同群消息去重窗口（秒）：同 message_id + user_id 在窗口内视为同一条消息
+
+
 def _connect_db():
     return aiosqlite.connect(DB_PATH, timeout=15.0)
 
@@ -1832,7 +1835,8 @@ async def init_db():
             table_name = f"group_{group_id}"
             await db.execute(f'''
                 CREATE TABLE IF NOT EXISTS "{table_name}" (
-                    message_id TEXT UNIQUE,
+                    id INTEGER PRIMARY KEY,
+                    message_id TEXT,
                     timestamp INTEGER,
                     user_id TEXT,
                     content TEXT
@@ -1840,6 +1844,10 @@ async def init_db():
             ''')
             await db.execute(
                 f'CREATE INDEX IF NOT EXISTS "idx_{table_name}_timestamp" ON "{table_name}" (timestamp)'
+            )
+            await db.execute(
+                f'CREATE INDEX IF NOT EXISTS "idx_{table_name}_dedup" '
+                f'ON "{table_name}" (message_id, user_id, timestamp)'
             )
 
         await db.execute('''
@@ -1881,7 +1889,12 @@ async def insert_messages_batch(group_id: int, records: list[tuple]) -> int:
 
     table_name = f"group_{group_id}"
     chat_rows = [
-        (str(msg_id), int(timestamp), str(user_id), content)
+        (
+            str(msg_id), int(timestamp), str(user_id), content,
+            str(msg_id), str(user_id),
+            int(timestamp) - MESSAGE_DEDUP_WINDOW,
+            int(timestamp) + MESSAGE_DEDUP_WINDOW,
+        )
         for msg_id, timestamp, user_id, _qq, _grp, content in valid_records
     ]
     user_rows = [
@@ -1895,7 +1908,16 @@ async def insert_messages_batch(group_id: int, records: list[tuple]) -> int:
     try:
         async with _connect_db() as db:
             await db.executemany(
-                f'INSERT OR IGNORE INTO "{table_name}" (message_id, timestamp, user_id, content) VALUES (?, ?, ?, ?)',
+                f'''
+                INSERT INTO "{table_name}" (message_id, timestamp, user_id, content)
+                SELECT ?, ?, ?, ?
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM "{table_name}"
+                    WHERE message_id = ?
+                      AND user_id = ?
+                      AND timestamp BETWEEN ? AND ?
+                )
+                ''',
                 chat_rows,
             )
             await db.executemany(
@@ -1905,6 +1927,7 @@ async def insert_messages_batch(group_id: int, records: list[tuple]) -> int:
                 ON CONFLICT(user_id) DO UPDATE SET
                     qq_nickname=excluded.qq_nickname,
                     last_global_speak_time=excluded.last_global_speak_time
+                WHERE excluded.last_global_speak_time >= user_info.last_global_speak_time
                 ''',
                 user_rows,
             )
@@ -1915,6 +1938,7 @@ async def insert_messages_batch(group_id: int, records: list[tuple]) -> int:
                 ON CONFLICT(user_id, group_id) DO UPDATE SET
                     group_nickname=excluded.group_nickname,
                     last_group_speak_time=excluded.last_group_speak_time
+                WHERE excluded.last_group_speak_time >= user_group_info.last_group_speak_time
                 ''',
                 group_user_rows,
             )
@@ -1990,27 +2014,26 @@ async def insert_reply_stats(
 
 
 async def _load_history_rows(group_id: int, message_id, dynamic_limit: int) -> list:
-    """取最近 dynamic_limit 条历史（排除本次提问，上界为本次提问 rowid），返回 rowid 升序。"""
+    """取最近 dynamic_limit 条历史（严格早于本次提问 id），返回 id 升序。"""
     table_name = f"group_{group_id}"
     rows = []
     try:
         async with _connect_db() as db:
             query = f'''
-                SELECT g.timestamp, u.qq_nickname, ug.group_nickname, g.content, g.rowid
+                SELECT g.timestamp, u.qq_nickname, ug.group_nickname, g.content, g.id
                 FROM "{table_name}" g
                 LEFT JOIN user_info u ON g.user_id = u.user_id
                 LEFT JOIN user_group_info ug ON g.user_id = ug.user_id AND ug.group_id = ?
-                WHERE g.message_id != ?
-                  AND g.rowid <= COALESCE(
-                        (SELECT rowid FROM "{table_name}" WHERE message_id = ?),
-                        9223372036854775807
-                      )
-                ORDER BY g.rowid DESC
+                WHERE g.id < COALESCE(
+                      (SELECT MAX(id) FROM "{table_name}" WHERE message_id = ?),
+                      9223372036854775807
+                    )
+                ORDER BY g.id DESC
                 LIMIT ?
             '''
             async with db.execute(
                     query,
-                    (group_id, str(message_id), str(message_id), dynamic_limit)
+                    (group_id, str(message_id), dynamic_limit)
             ) as cursor:
                 rows = await cursor.fetchall()
     except Exception as e:
@@ -2020,28 +2043,27 @@ async def _load_history_rows(group_id: int, message_id, dynamic_limit: int) -> l
     return rows
 
 
-async def _load_rows_after(group_id: int, message_id, watermark_rowid: int) -> list:
-    """读取 rowid 严格大于 watermark_rowid 且不超过本次提问 rowid 的增量消息（升序）。"""
+async def _load_rows_after(group_id: int, message_id, watermark_id: int) -> list:
+    """读取 id 严格大于 watermark_id 且小于本次提问 id 的增量消息（升序）。"""
     table_name = f"group_{group_id}"
     rows = []
     try:
         async with _connect_db() as db:
             query = f'''
-                SELECT g.timestamp, u.qq_nickname, ug.group_nickname, g.content, g.rowid
+                SELECT g.timestamp, u.qq_nickname, ug.group_nickname, g.content, g.id
                 FROM "{table_name}" g
                 LEFT JOIN user_info u ON g.user_id = u.user_id
                 LEFT JOIN user_group_info ug ON g.user_id = ug.user_id AND ug.group_id = ?
-                WHERE g.message_id != ?
-                  AND g.rowid > ?
-                  AND g.rowid <= COALESCE(
-                        (SELECT rowid FROM "{table_name}" WHERE message_id = ?),
+                WHERE g.id > ?
+                  AND g.id < COALESCE(
+                        (SELECT MAX(id) FROM "{table_name}" WHERE message_id = ?),
                         9223372036854775807
                       )
-                ORDER BY g.rowid ASC
+                ORDER BY g.id ASC
             '''
             async with db.execute(
                     query,
-                    (group_id, str(message_id), watermark_rowid, str(message_id))
+                    (group_id, watermark_id, str(message_id))
             ) as cursor:
                 rows = await cursor.fetchall()
     except Exception as e:
@@ -2070,7 +2092,10 @@ async def _load_user_display_map(group_id: int) -> dict:
 
 def _format_history_lines(rows: list, user_display_map: dict) -> list[str]:
     def convert_reply_time(match):
-        dt_str = datetime.datetime.fromtimestamp(int(match.group(1))).strftime("%m-%d %H:%M:%S")
+        try:
+            dt_str = datetime.datetime.fromtimestamp(int(match.group(1))).strftime("%m-%d %H:%M:%S")
+        except (ValueError, OSError, OverflowError):
+            return match.group(0)
         speaker = user_display_map.get(match.group(2), match.group(2))
         return f"[引用回复(时间：{dt_str}，发言人：{speaker})]"
 
@@ -2080,7 +2105,10 @@ def _format_history_lines(rows: list, user_display_map: dict) -> list[str]:
 
     history_lines = []
     for row in rows:
-        msg_time = datetime.datetime.fromtimestamp(row[0]).strftime("%m-%d %H:%M")
+        try:
+            msg_time = datetime.datetime.fromtimestamp(row[0]).strftime("%m-%d %H:%M")
+        except (ValueError, OSError, OverflowError, TypeError):
+            msg_time = str(row[0])
         display_name = _format_display_name(row[1] or "未知用户", row[2] or "")
         text_content = re.sub(
             r'\[引用回复\(时间：(\d+)，发言人：(.*?)\)\]',
@@ -2643,20 +2671,24 @@ async def send_and_save(
         try:
             content_to_save = await parse_message_content(bot, event.group_id, sent_msg)
             bot_timestamp = int(datetime.datetime.now().timestamp())
+            bot_qq_name = _bot_nickname
+            bot_user_id = str(bot.self_id)
             try:
                 bot_info = await bot.get_login_info()
-                bot_qq_name = bot_info.get("nickname", "AI助手")
+                bot_qq_name = bot_info.get("nickname") or _bot_nickname
                 bot_user_id = str(bot_info.get("user_id", bot.self_id))
+            except Exception:
+                pass
+            bot_group_name = bot_qq_name
+            try:
                 bot_member = await bot.get_group_member_info(
                     group_id=event.group_id,
-                    user_id=bot_info.get("user_id", bot.self_id),
+                    user_id=bot_user_id,
                     no_cache=False
                 )
                 bot_group_name = (bot_member.get("card") or "").strip() or bot_qq_name
             except Exception:
-                bot_qq_name = "AI助手"
-                bot_group_name = "AI助手"
-                bot_user_id = str(bot.self_id)
+                pass
 
             await insert_message_to_db(
                 send_result["message_id"],
@@ -2741,7 +2773,7 @@ class ChatService:
             delta_rows: list = []
             if sess.can_extend():
                 delta_rows = await _load_rows_after(
-                    event.group_id, event.message_id, sess.watermark_rowid
+                    event.group_id, event.message_id, sess.watermark_id
                 )
                 if len(sess.base_rows) + len(delta_rows) <= SESSION_MAX_HISTORY:
                     rows = sess.base_rows + delta_rows
@@ -2987,10 +3019,7 @@ chat_handler = on_message(rule=is_message_to_bot, priority=50, block=True)
 
 
 @chat_handler.handle()
-async def handle_ai_chat(bot: Bot, event: Event):
-    if not isinstance(event, GroupMessageEvent):
-        await chat_handler.finish("抱歉，当前功能仅限群聊使用哦")
-        return
+async def handle_ai_chat(bot: Bot, event: GroupMessageEvent):
     if event.group_id not in ALLOWED_GROUPS:
         return
 

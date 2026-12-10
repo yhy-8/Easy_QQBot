@@ -83,7 +83,7 @@ def test_new_conversation_uses_dynamic_length(loaders):
 
     session = ea._group_session[GROUP]
     assert session.active is True
-    assert session.watermark_rowid == 2
+    assert session.watermark_id == 2
     assert session.last_bot_ts > 0
     assert "--- 真实群聊历史记录 ---" in final
     assert "问题" in final
@@ -99,7 +99,7 @@ def test_new_conversation_without_history_has_no_block(loaders):
 
 def test_new_conversation_empty_history_keeps_watermark_zero(loaders):
     _prompts(loaders)
-    assert ea._group_session[GROUP].watermark_rowid == 0
+    assert ea._group_session[GROUP].watermark_id == 0
 
 
 # --------------------------------------------------------------------------
@@ -116,7 +116,7 @@ def test_continuation_appends_and_keeps_prefix(loaders):
     assert loaders["dynamic_calls"] == 1  # 延续不再调用前置 AI
     assert loaders["after_calls"] == 1
     assert [r[4] for r in rows2] == [1, 2, 3]
-    assert ea._group_session[GROUP].watermark_rowid == 3
+    assert ea._group_session[GROUP].watermark_id == 3
 
     loaders["increments"] = [_row(3, "c"), _row(4, "d")]
     _, third, rows3, ext3 = _prompts(loaders, message_id="m3", user_input="q3")
@@ -136,7 +136,7 @@ def test_continuation_without_new_messages(loaders):
     _, _, rows, extended = _prompts(loaders, message_id="m2")
     assert extended is True
     assert [r[4] for r in rows] == [1]
-    assert ea._group_session[GROUP].watermark_rowid == 1
+    assert ea._group_session[GROUP].watermark_id == 1
 
 
 def test_continuation_from_empty_base_loads_all(loaders):
@@ -196,7 +196,7 @@ def test_concurrent_build_prompts_serialized_without_duplicate_rows(monkeypatch)
     assert [r[4] for r in rows1] == [1, 2, 3]
     assert [r[4] for r in rows2] == [1, 2, 3, 4]
     assert [r[4] for r in ea._group_session[GROUP].base_rows] == [1, 2, 3, 4]
-    assert ea._group_session[GROUP].watermark_rowid == 4
+    assert ea._group_session[GROUP].watermark_id == 4
 
 
 # --------------------------------------------------------------------------
@@ -212,7 +212,7 @@ def test_window_expiry_starts_new_conversation(loaders):
     assert extended is False
     assert loaders["dynamic_calls"] == 2
     assert rows == loaders["history"]
-    assert ea._group_session[GROUP].watermark_rowid == 9
+    assert ea._group_session[GROUP].watermark_id == 9
 
 
 def test_group_session_can_extend_requires_active_and_window():

@@ -8,6 +8,7 @@ import json
 import random
 import time
 import tomllib
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from nonebot import on_message, get_driver, logger
@@ -228,6 +229,11 @@ class UnsupportedAPITypeError(ValueError):
 
 class ModelHTTPError(RuntimeError):
     """模型请求返回非 200 状态码。"""
+
+    @classmethod
+    def from_status(cls, status: int, body: str) -> "ModelHTTPError":
+        detail = body.strip()
+        return cls(f"HTTP {status}: {detail}" if detail else f"HTTP {status}")
 
 
 # ========== 通用辅助函数 ==========
@@ -1648,7 +1654,7 @@ async def _run_third_search_loop(
                 timeout=aiohttp.ClientTimeout(total=config.ai_chat_timeout),
         ) as next_resp:
             if next_resp.status != 200:
-                raise ModelHTTPError(await next_resp.text())
+                raise ModelHTTPError.from_status(next_resp.status, await next_resp.text())
             current_data = await next_resp.json()
             total_usage = total_usage + protocol.extract_usage(current_data)
 
@@ -1910,19 +1916,28 @@ MESSAGE_DEDUP_WINDOW = 3600  # 同群消息去重窗口（秒）：同 message_i
 
 
 class ChatDatabase:
-    """持久化 SQLite 仓储：单长连接 + 异步串行锁，启用 WAL 与 synchronous=NORMAL。"""
+    """持久化 SQLite 仓储：单长连接 + 异步串行锁，启用 WAL 与 synchronous=NORMAL；异常时重置连接自愈。"""
 
     def __init__(self) -> None:
         self._conn: aiosqlite.Connection | None = None
         self._conn_path: str = ""
         self._lock = asyncio.Lock()
 
+    async def _reset_conn(self) -> None:
+        """关闭并清空当前持久化连接（需在持有 _lock 时调用），下次访问时自动重连。"""
+        conn = self._conn
+        self._conn = None
+        self._conn_path = ""
+        if conn is not None:
+            try:
+                await conn.close()
+            except Exception:
+                pass
+
     async def _ensure_conn(self) -> aiosqlite.Connection:
         target_path = config.db_path
         if self._conn is not None and self._conn_path != target_path:
-            await self._conn.close()
-            self._conn = None
-            self._conn_path = ""
+            await self._reset_conn()
         if self._conn is None:
             conn = await aiosqlite.connect(target_path, timeout=15.0)
             try:
@@ -1936,10 +1951,27 @@ class ChatDatabase:
             self._conn_path = target_path
         return self._conn
 
-    async def init(self) -> None:
-        Path(config.db_path).parent.mkdir(parents=True, exist_ok=True)
+    @asynccontextmanager
+    async def _acquire(self, *, write: bool = False):
+        """串行获取持久化连接；写操作自动提交，任意异常时安全回滚并重置连接以自愈。"""
         async with self._lock:
             db = await self._ensure_conn()
+            try:
+                yield db
+                if write:
+                    await db.commit()
+            except Exception:
+                if write:
+                    try:
+                        await db.rollback()
+                    except Exception:
+                        pass
+                await self._reset_conn()
+                raise
+
+    async def init(self) -> None:
+        Path(config.db_path).parent.mkdir(parents=True, exist_ok=True)
+        async with self._acquire(write=True) as db:
             await db.execute('''
                 CREATE TABLE IF NOT EXISTS "user_info" (
                     user_id TEXT PRIMARY KEY,
@@ -1998,15 +2030,11 @@ class ChatDatabase:
             await db.execute(
                 'CREATE INDEX IF NOT EXISTS "idx_reply_stats_timestamp" ON "reply_stats" (timestamp)'
             )
-            await db.commit()
         logger.info("[AI Chat] 数据库初始化完成")
 
     async def close(self) -> None:
         async with self._lock:
-            if self._conn is not None:
-                await self._conn.close()
-                self._conn = None
-                self._conn_path = ""
+            await self._reset_conn()
 
     async def insert_messages_batch(self, group_id: int, records: list[tuple]) -> int:
         """在单事务内批量写入聊天记录及用户信息，返回实际新增写入的条数，异常回滚并只记日志。"""
@@ -2035,51 +2063,45 @@ class ChatDatabase:
             for _mid, timestamp, user_id, _qq, group_nickname, _content in valid_records
         ]
         try:
-            async with self._lock:
-                db = await self._ensure_conn()
-                try:
-                    before = db.total_changes
-                    await db.executemany(
-                        f'''
-                        INSERT INTO "{table_name}" (message_id, timestamp, user_id, content)
-                        SELECT ?, ?, ?, ?
-                        WHERE NOT EXISTS (
-                            SELECT 1 FROM "{table_name}"
-                            WHERE message_id = ?
-                              AND user_id = ?
-                              AND timestamp BETWEEN ? AND ?
-                        )
-                        ''',
-                        chat_rows,
+            async with self._acquire(write=True) as db:
+                before = db.total_changes
+                await db.executemany(
+                    f'''
+                    INSERT INTO "{table_name}" (message_id, timestamp, user_id, content)
+                    SELECT ?, ?, ?, ?
+                    WHERE NOT EXISTS (
+                        SELECT 1 FROM "{table_name}"
+                        WHERE message_id = ?
+                          AND user_id = ?
+                          AND timestamp BETWEEN ? AND ?
                     )
-                    inserted = db.total_changes - before
-                    await db.executemany(
-                        '''
-                        INSERT INTO "user_info" (user_id, qq_nickname, last_global_speak_time)
-                        VALUES (?, ?, ?)
-                        ON CONFLICT(user_id) DO UPDATE SET
-                            qq_nickname=excluded.qq_nickname,
-                            last_global_speak_time=excluded.last_global_speak_time
-                        WHERE excluded.last_global_speak_time >= user_info.last_global_speak_time
-                        ''',
-                        user_rows,
-                    )
-                    await db.executemany(
-                        '''
-                        INSERT INTO "user_group_info" (user_id, group_id, group_nickname, last_group_speak_time)
-                        VALUES (?, ?, ?, ?)
-                        ON CONFLICT(user_id, group_id) DO UPDATE SET
-                            group_nickname=excluded.group_nickname,
-                            last_group_speak_time=excluded.last_group_speak_time
-                        WHERE excluded.last_group_speak_time >= user_group_info.last_group_speak_time
-                        ''',
-                        group_user_rows,
-                    )
-                    await db.commit()
-                    return inserted
-                except Exception:
-                    await db.rollback()
-                    raise
+                    ''',
+                    chat_rows,
+                )
+                inserted = db.total_changes - before
+                await db.executemany(
+                    '''
+                    INSERT INTO "user_info" (user_id, qq_nickname, last_global_speak_time)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(user_id) DO UPDATE SET
+                        qq_nickname=excluded.qq_nickname,
+                        last_global_speak_time=excluded.last_global_speak_time
+                    WHERE excluded.last_global_speak_time >= user_info.last_global_speak_time
+                    ''',
+                    user_rows,
+                )
+                await db.executemany(
+                    '''
+                    INSERT INTO "user_group_info" (user_id, group_id, group_nickname, last_group_speak_time)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(user_id, group_id) DO UPDATE SET
+                        group_nickname=excluded.group_nickname,
+                        last_group_speak_time=excluded.last_group_speak_time
+                    WHERE excluded.last_group_speak_time >= user_group_info.last_group_speak_time
+                    ''',
+                    group_user_rows,
+                )
+                return inserted
         except Exception as e:
             logger.exception(f"[AI Chat] 数据库错误，异步写入失败: {e}")
             return 0
@@ -2115,41 +2137,35 @@ class ChatDatabase:
         if not config.is_group_allowed(group_id):
             return
         try:
-            async with self._lock:
-                db = await self._ensure_conn()
-                try:
-                    await db.execute(
-                        '''
-                        INSERT INTO "reply_stats" (
-                            timestamp, bot_id, group_id, user_id, trigger_message_id,
-                            model_name, model_id, mode, history_count, image_count,
-                            search_count, is_cache_extended, uncached_input_tokens,
-                            cached_input_tokens, output_tokens, duration_ms
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        ''',
-                        (
-                            int(timestamp),
-                            str(bot_id),
-                            int(group_id),
-                            str(user_id),
-                            str(trigger_message_id),
-                            str(model_name),
-                            str(model_id),
-                            str(mode),
-                            int(history_count),
-                            int(image_count),
-                            int(search_count),
-                            1 if is_cache_extended else 0,
-                            int(usage.uncached_input_tokens),
-                            int(usage.cached_input_tokens),
-                            int(usage.output_tokens),
-                            int(duration_ms),
-                        ),
-                    )
-                    await db.commit()
-                except Exception:
-                    await db.rollback()
-                    raise
+            async with self._acquire(write=True) as db:
+                await db.execute(
+                    '''
+                    INSERT INTO "reply_stats" (
+                        timestamp, bot_id, group_id, user_id, trigger_message_id,
+                        model_name, model_id, mode, history_count, image_count,
+                        search_count, is_cache_extended, uncached_input_tokens,
+                        cached_input_tokens, output_tokens, duration_ms
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ''',
+                    (
+                        int(timestamp),
+                        str(bot_id),
+                        int(group_id),
+                        str(user_id),
+                        str(trigger_message_id),
+                        str(model_name),
+                        str(model_id),
+                        str(mode),
+                        int(history_count),
+                        int(image_count),
+                        int(search_count),
+                        1 if is_cache_extended else 0,
+                        int(usage.uncached_input_tokens),
+                        int(usage.cached_input_tokens),
+                        int(usage.output_tokens),
+                        int(duration_ms),
+                    ),
+                )
         except Exception as e:
             logger.exception(f"[AI Chat] 回复统计写入失败: {e}")
 
@@ -2157,8 +2173,7 @@ class ChatDatabase:
         """查询指定 message_id 在群表中的最新自增 id，不存在或异常时返回 None。"""
         table_name = f"group_{group_id}"
         try:
-            async with self._lock:
-                db = await self._ensure_conn()
+            async with self._acquire() as db:
                 async with db.execute(
                         f'SELECT MAX(id) FROM "{table_name}" WHERE message_id = ?',
                         (str(message_id),),
@@ -2174,8 +2189,7 @@ class ChatDatabase:
         table_name = f"group_{group_id}"
         rows = []
         try:
-            async with self._lock:
-                db = await self._ensure_conn()
+            async with self._acquire() as db:
                 query = f'''
                     SELECT g.timestamp, u.qq_nickname, ug.group_nickname, g.content, g.id
                     FROM "{table_name}" g
@@ -2196,12 +2210,18 @@ class ChatDatabase:
         rows.reverse()
         return rows
 
-    async def load_rows_after(self, group_id: int, message_id, watermark_id: int) -> list:
-        """读取 id 严格大于 watermark_id 且小于本次提问 id 的增量消息（升序）。"""
+    async def load_rows_after(
+            self,
+            group_id: int,
+            message_id,
+            watermark_id: int,
+            limit: int | None = None,
+    ) -> list:
+        """读取 id 严格大于 watermark_id 且小于本次提问 id 的增量消息（升序，可选条数上限）。"""
         table_name = f"group_{group_id}"
         try:
-            async with self._lock:
-                db = await self._ensure_conn()
+            async with self._acquire() as db:
+                limit_clause = "\n                    LIMIT ?" if limit is not None else ""
                 query = f'''
                     SELECT g.timestamp, u.qq_nickname, ug.group_nickname, g.content, g.id
                     FROM "{table_name}" g
@@ -2212,9 +2232,14 @@ class ChatDatabase:
                             (SELECT MAX(id) FROM "{table_name}" WHERE message_id = ?),
                             9223372036854775807
                           )
-                    ORDER BY g.id ASC
+                    ORDER BY g.id ASC{limit_clause}
                 '''
-                async with db.execute(query, (group_id, watermark_id, str(message_id))) as cursor:
+                params: tuple = (
+                    (group_id, watermark_id, str(message_id), limit)
+                    if limit is not None
+                    else (group_id, watermark_id, str(message_id))
+                )
+                async with db.execute(query, params) as cursor:
                     return await cursor.fetchall()
         except Exception as e:
             logger.exception(f"[AI Chat]数据库增量提取异常： {e}")
@@ -2223,8 +2248,7 @@ class ChatDatabase:
     async def load_user_display_map(self, group_id: int) -> dict[str, str]:
         user_display_map: dict[str, str] = {}
         try:
-            async with self._lock:
-                db = await self._ensure_conn()
+            async with self._acquire() as db:
                 async with db.execute(
                         'SELECT ug.user_id, ug.group_nickname, u.qq_nickname '
                         'FROM user_group_info ug '
@@ -2268,8 +2292,7 @@ class ChatDatabase:
             params = (t10m, t10m, t30m, t30m, t1h, t1h, t2h, t2h, t4h, t4h, t6h)
 
         try:
-            async with self._lock:
-                db = await self._ensure_conn()
+            async with self._acquire() as db:
                 async with db.execute(sql, params) as cursor:
                     return await cursor.fetchone()
         except Exception as e:
@@ -2973,8 +2996,9 @@ class ChatService:
                     extended = True
                     out_of_order = True
                 else:
+                    remaining_limit = SESSION_MAX_HISTORY - len(sess.base_rows) + 1
                     delta_rows = await chat_db.load_rows_after(
-                        event.group_id, event.message_id, sess.watermark_id
+                        event.group_id, event.message_id, sess.watermark_id, limit=remaining_limit
                     )
                     if len(sess.base_rows) + len(delta_rows) <= SESSION_MAX_HISTORY:
                         rows = sess.base_rows + delta_rows
@@ -3076,7 +3100,7 @@ class ChatService:
                 timeout=aiohttp.ClientTimeout(total=config.ai_chat_timeout),
         ) as response:
             if response.status != 200:
-                raise ModelHTTPError(await response.text())
+                raise ModelHTTPError.from_status(response.status, await response.text())
             data = await response.json()
 
         if request.use_third_search:
@@ -3319,7 +3343,7 @@ async def handle_ai_chat(bot: Bot, event: GroupMessageEvent):
             is_finish=True,
         )
     except ModelHTTPError as e:
-        logger.warning(f"[AI Chat] 模型 {model_config['name']} 首轮请求失败: {e}")
+        logger.warning(f"[AI Chat] 模型 {model_config['name']} 请求失败: {e}")
         await send_and_save(
             bot, event, chat_handler,
             MessageSegment.at(event.user_id) + f"\n（模型：{model_config['name']}）请求失败 \n错误信息: {e}",

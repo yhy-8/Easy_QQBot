@@ -95,7 +95,7 @@ NoneBot 生命周期与事件
    │  ├─ resolve_visuals() → apply_visual_placeholders()
    │  ├─ build_prompts()
    │  │  ├─ 持 GroupSession.lock 读取并更新单群会话状态（窗口内且累计 <= SESSION_MAX_HISTORY 则延续；并发乱序时从快照切片且不回退水印）
-   │  │  ├─ 延续：chat_db.load_rows_after() 增量追加并仅格式化增量行；新对话：get_dynamic_history_length() → chat_db.load_history_rows()
+   │  │  ├─ 延续：chat_db.load_rows_after() 按剩余上限 + 1 增量读取并仅格式化增量行；新对话：get_dynamic_history_length() → chat_db.load_history_rows()
    │  │  ├─ GroupSession.commit() 提交快照、已格式化前缀行、水印与 last_bot_ts，并返回本轮 is_cache_extended
    │  │  └─ 组装 system_prompt 与 final_prompt（有视觉时在历史之后插入视觉说明）
    │  ├─ build_model_request()：通过 PROTOCOLS[api_type] 组装请求与工具声明
@@ -121,7 +121,7 @@ NoneBot 生命周期与事件
 
 核心约束：
 
-- **持久连接与同事务写入**：`ChatDatabase` 维护单长连接（WAL + `synchronous=NORMAL`）与异步串行锁，并在 `shutdown()` 关闭。`insert_messages_batch()` / `insert_message()` 在同一事务内依次执行 `group_{id}` 的窗口去重写入（同 `message_id` 与 `user_id` 在 `MESSAGE_DEDUP_WINDOW` 内跳过重复记录，按 `total_changes` 差值返回实际写入条数）与 `user_info` / `user_group_info` 的单调时间戳 UPSERT（仅当写入时间戳不小于已有记录时更新）；异常回滚并只记日志不抛向事件层。启动同步按群单事务批量写入。
+- **持久连接与同事务写入**：`ChatDatabase` 维护单长连接（WAL + `synchronous=NORMAL`）与异步串行锁，并在 `shutdown()` 关闭；任意读写异常时安全回滚并重置连接，下次访问自动重连自愈。`insert_messages_batch()` / `insert_message()` 在同一事务内依次执行 `group_{id}` 的窗口去重写入（同 `message_id` 与 `user_id` 在 `MESSAGE_DEDUP_WINDOW` 内跳过重复记录，按 `total_changes` 差值返回实际写入条数）与 `user_info` / `user_group_info` 的单调时间戳 UPSERT（仅当写入时间戳不小于已有记录时更新）；异常回滚并只记日志不抛向事件层。启动同步按群单事务批量写入。
 - **快速回复不入库**：`send_and_save()` 仅在 `is_finish=True` 且拿到 `message_id` 时写库；`sync_history_on_startup()` 同步群史时通过 `_is_quick_ack_content()` 跳过机器人自身发出的快速回复，判断规则直接绑定 `QUICK_ACK_TEMPLATE`。
 - **`id` 顺序与上界**：历史查询（`chat_db.load_history_rows`）和增量追加（`chat_db.load_rows_after`）均以自增主键 `id` 为顺序和边界，上界限定为当前提问 `message_id` 对应的最新 `id`（严格小于该 `id`）。
 - **`reply_stats` 口径**：仅记录正式 AI 回复（含第三方搜索多轮累计 Token），不包含前置动态历史模型（`get_dynamic_history_length`）的 Token，也不包含校验拦截或请求失败的调用；写入在 `complete()` 完成后、`send_and_save()` 之前执行，异常只记日志不阻断回复。

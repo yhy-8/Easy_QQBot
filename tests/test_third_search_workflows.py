@@ -183,7 +183,7 @@ def test_openai_mixed_batch_and_direct_bad_shapes(monkeypatch, fake_session, moc
 def test_openai_followup_non_200_raises(monkeypatch, fake_session, mock_search):
     patch_config(monkeypatch, max_search_rounds=1)
     session = fake_session([FakeResponse(500, text="upstream boom")])
-    with pytest.raises(ea.ModelHTTPError, match="upstream boom"):
+    with pytest.raises(ea.ModelHTTPError, match=r"HTTP 500: upstream boom"):
         _run_loop(ea.OpenAIProtocol, session, _openai_initial([_call()]))
 
 

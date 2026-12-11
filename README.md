@@ -209,7 +209,7 @@ search = true                       # 是否自带联网搜索
 | 配置项 | 说明 |
 |--------|------|
 | `ALLOWED_GROUPS` | 允许机器人响应的群号列表 |
-| `DB_PATH` | SQLite 数据库路径；请确保上级目录存在且机器人有写入权限 |
+| `DB_PATH` | SQLite 数据库路径；启动时自动创建缺失的上级目录，请确保机器人有写入权限 |
 | `ENABLE_QUICK_ACK` | 是否先回复"Waiting……"提示，缓解等待焦虑 |
 | `ENABLE_AI_HISTORY_DECISION` | 开启后由 AI 决定读取多少聊天记录；关闭后使用本地统计方式 |
 | `DYNAMIC_HISTORY_MODEL` | 上述决策使用的模型，通常用最便宜的模型 |
@@ -222,7 +222,7 @@ search = true                       # 是否自带联网搜索
 | `THIRD_SEARCH_PROVIDER` | 当前启用的第三方搜索服务标识（如 `"bocha"`、`"deepseek"`） |
 | `THIRD_SEARCH_CONFIGS` | 各第三方搜索服务的独立配置字典（含各自密钥、端点与默认参数，如博查的 `default_summary`、DeepSeek 的 `default_need_content` / `localization`） |
 | `THIRD_SEARCH_TIMEOUT` | 第三方搜索超时秒数 |
-| `MAX_SEARCH_ROUNDS` | 最大搜索轮数。AI 每轮可并行发起一次或多次搜索，轮次用尽后强制文本回复；小于等于 0 时不提供第三方搜索工具 |
+| `MAX_SEARCH_ROUNDS` | 最大搜索轮数。AI 每轮可并行发起一次或多次搜索，轮次用尽后强制文本回复；开启第三方搜索时须大于 0 |
 | `IMAGE_BASE_DIR` | 图片路径：同机留空；跨Docker填容器内挂载的绝对路径 |
 | `DEFAULT_MODE` | 无 /A /a 前缀时的默认模式 |
 | `MODELS_CONFIG.*.api_type` | `"openai"` 兼容绝大多数国产模型和中转站；`"anthropic"` 用于 Anthropic 兼容端点（DeepSeek 官方联网搜索走这里）；`"gemini"` 用于 Google Gemini |

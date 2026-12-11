@@ -273,8 +273,13 @@ def test_complete_third_search_flow(temp_db, fake_session, monkeypatch):
 def test_send_model_request_non_200_raises(temp_db, fake_session, monkeypatch):
     selection = _selection(monkeypatch, _base_config())
     request = ea.ChatService.build_model_request(selection, "SYS", "USER", [])
-    session = fake_session([FakeResponse(500, text="upstream down")])
-    with pytest.raises(ea.ModelHTTPError, match="upstream down"):
+    session = fake_session([
+        FakeResponse(500, text="upstream down"),
+        FakeResponse(502, text="   "),
+    ])
+    with pytest.raises(ea.ModelHTTPError, match=r"HTTP 500: upstream down"):
+        run(ea.ChatService.send_model_request(session, selection, request))
+    with pytest.raises(ea.ModelHTTPError, match=r"^HTTP 502$"):
         run(ea.ChatService.send_model_request(session, selection, request))
 
 

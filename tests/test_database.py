@@ -91,6 +91,52 @@ def test_chat_db_reopens_on_path_change_and_cleans_up_on_pragma_failure(monkeypa
     assert ea.chat_db._conn is None
 
 
+def test_chat_db_recovers_automatically_after_connection_breaks(temp_db, logger):
+    run(ea.chat_db.insert_message("m1", GROUP, 100, "u1", "qq", "grp", "before"))
+    dead_conn = ea.chat_db._conn
+    assert dead_conn is not None
+    # 模拟持久化连接意外关闭：本次查询失败后重置连接，后续读写自动重建并恢复正常
+    run(dead_conn.close())
+
+    assert run(ea.chat_db.load_history_rows(GROUP, "m2", 10)) == []
+    assert ea.chat_db._conn is None
+    assert logger.contains("exception")
+
+    rows = run(ea.chat_db.load_history_rows(GROUP, "m2", 10))
+    assert [r[3] for r in rows] == ["before"]
+    assert ea.chat_db._conn is not None and ea.chat_db._conn is not dead_conn
+
+    # 即使 rollback 与 close 本身也抛错，仍能清空坏连接并在下次写入自动自愈
+    class TotallyBrokenConn:
+        total_changes = 0
+
+        async def executemany(self, *args, **kwargs):
+            raise RuntimeError("io dead")
+
+        async def rollback(self):
+            raise RuntimeError("rollback dead")
+
+        async def close(self):
+            raise RuntimeError("close dead")
+
+    prev_conn = ea.chat_db._conn
+    run(prev_conn.close())
+    ea.chat_db._conn = TotallyBrokenConn()
+    ea.chat_db._conn_path = ea.config.db_path
+
+    assert run(ea.chat_db.insert_messages_batch(
+        GROUP, [("m2", 101, "u1", "qq", "grp", "fail_once")]
+    )) == 0
+    assert ea.chat_db._conn is None
+
+    assert run(ea.chat_db.insert_messages_batch(
+        GROUP, [("m2", 101, "u1", "qq", "grp", "recovered")]
+    )) == 1
+    assert [r[3] for r in run(ea.chat_db.load_history_rows(GROUP, "m3", 10))] == [
+        "before", "recovered"
+    ]
+
+
 # --------------------------------------------------------------------------
 # insert_message / insert_messages_batch
 # --------------------------------------------------------------------------
@@ -312,6 +358,9 @@ def test_load_rows_after_incremental_and_bounded(temp_db):
     watermark = _row_id("m2")
     rows = run(ea.chat_db.load_rows_after(GROUP, "m5", watermark))
     assert [row[3] for row in rows] == ["c3", "c4"]
+
+    limited = run(ea.chat_db.load_rows_after(GROUP, "m5", watermark, limit=1))
+    assert [row[3] for row in limited] == ["c3"]
 
 
 def test_load_rows_after_empty_when_watermark_is_latest(temp_db):

@@ -24,6 +24,7 @@ def loaders(monkeypatch):
         "dynamic": 80,
         "history_calls": 0,
         "after_calls": 0,
+        "last_after_limit": None,
         "dynamic_calls": 0,
         "last_current_message": None,
     }
@@ -32,9 +33,11 @@ def loaders(monkeypatch):
         state["history_calls"] += 1
         return list(state["history"])
 
-    async def fake_after(group_id, message_id, watermark):
+    async def fake_after(group_id, message_id, watermark, limit=None):
         state["after_calls"] += 1
-        return [row for row in state["increments"] if row[4] > watermark]
+        state["last_after_limit"] = limit
+        rows = [row for row in state["increments"] if row[4] > watermark]
+        return rows[:limit] if limit is not None else rows
 
     async def fake_display(group_id):
         return dict(state["display"])
@@ -176,9 +179,10 @@ def test_concurrent_build_prompts_serialized_without_duplicate_rows(monkeypatch)
     all_rows = [_row(1, "h1"), _row(2, "h2"), _row(3, "r3"), _row(4, "m4")]
     upper = {"m4": 3, "m5": 4}
 
-    async def slow_after(group_id, message_id, watermark):
+    async def slow_after(group_id, message_id, watermark, limit=None):
         await asyncio.sleep(0.03 if message_id == "m4" else 0.005)
-        return [r for r in all_rows if watermark < r[4] <= upper[message_id]]
+        rows = [r for r in all_rows if watermark < r[4] <= upper[message_id]]
+        return rows[:limit] if limit is not None else rows
 
     async def fake_display(group_id):
         return {}
@@ -279,18 +283,20 @@ def test_session_max_history_triggers_new_conversation(loaders, monkeypatch):
     _, _, _, ext1 = _prompts(loaders, message_id="m1")
     assert ext1 is False
 
-    # 2 + 1 == 3（正好在上限内，继续延续会话）
+    # 2 + 1 == 3（正好在上限内，继续延续会话；查增量只请求 剩余上限 + 1 = 2 行）
     loaders["increments"] = [_row(3, "c")]
     _, _, rows2, ext2 = _prompts(loaders, message_id="m2")
     assert loaders["dynamic_calls"] == 1
+    assert loaders["last_after_limit"] == 2
     assert [r[4] for r in rows2] == [1, 2, 3]
     assert ext2 is True
 
-    # 3 + 1 == 4 > 3（超过上限，触发新对话重算）
-    loaders["increments"] = [_row(3, "c"), _row(4, "d")]
+    # 3 + 1 == 4 > 3（超过上限，触发新对话重算；查增量只请求 剩余上限 + 1 = 1 行）
+    loaders["increments"] = [_row(3, "c"), _row(4, "d"), _row(5, "e")]
     loaders["history"] = [_row(3, "c"), _row(4, "d")]
     _, _, rows3, ext3 = _prompts(loaders, message_id="m3")
     assert loaders["dynamic_calls"] == 2
+    assert loaders["last_after_limit"] == 1
     assert [r[4] for r in rows3] == [3, 4]
     assert ext3 is False
 

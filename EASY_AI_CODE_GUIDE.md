@@ -10,7 +10,7 @@
 
 基本约定：
 
-- **单文件部署**：不引入项目内部包；顶部 `# 配置区域` 对应本地部署配置，协议固定值、历史内部限制与快速回复模板位于配置区之外。
+- **代码与配置分离**：不引入项目内部包；所有运行配置由同目录 `config.toml`（基于标准库 `tomllib`）在启动阶段原子加载并强校验为不可变 `AppConfig` 实例，配置缺失或非法时抛出 `ConfigError` 终止启动；协议固定值、历史内部限制与快速回复模板位于源码内。
 - **分层职责**：事件入口层负责触发判定、校验、发消息、写统计与异常回复；解析、搜索、协议与对话编排分别落在对应类与辅助函数中。
 - **显式协议与搜索配置**：模型协议由 `MODELS_CONFIG[*]["api_type"]` 指定，第三方搜索服务由 `THIRD_SEARCH_PROVIDER` 与 `THIRD_SEARCH_CONFIGS` 指定，不做自动探测。
 
@@ -22,10 +22,6 @@
 
 ```text
 easy_ai.py
-├─ 配置区域
-│  ├─ 基础配置（白名单、数据库、超时、缓存窗口、图片目录、默认模式）
-│  ├─ 第三方搜索配置（总开关、服务标识、超时、最大轮数、THIRD_SEARCH_CONFIGS）
-│  └─ MODELS_CONFIG（default / A / B / C 等模型配置）
 ├─ 提示词与内部模板
 │  ├─ SERIOUS_SYSTEM_PROMPT / CASUAL_SYSTEM_PROMPT / MODE_PROMPTS
 │  ├─ QUICK_ACK_TEMPLATE / _build_quick_ack_msg() / _is_quick_ack_content()
@@ -34,9 +30,9 @@ easy_ai.py
 │  ├─ VisualAttachment / ParsedMessage / ResolvedVisual / _visual_placeholder_token()
 │  ├─ SearchResult / TokenUsage / ModelReply / ModelSelection
 │  ├─ PreparedModelRequest / ChatCompletion / GroupSession
-│  └─ UnsupportedAPITypeError / ModelHTTPError
+│  └─ ConfigError / UnsupportedAPITypeError / ModelHTTPError
 ├─ 通用辅助函数
-│  └─ _safe_nonneg_int() / _format_display_name() / _extract_event_nicknames()
+│  └─ _safe_nonneg_int() / _is_positive_number() / _format_timestamp() / _normalize_user_id() / _format_display_name() / _extract_event_nicknames()
 ├─ 第三方搜索提供方（可插拔）
 │  ├─ SEARCH_TOOL_NAME / SEARCH_TOOL_DESCRIPTION / SEARCH_CONTENT_MAX_CHARS / SEARCH_TOTAL_MAX_CHARS / SEARCH_EXHAUSTED_SUFFIX
 │  ├─ _has_api_key() / _clean_str_field() / _normalize_search_count() / _truncate_text() / _format_search_entries() / _post_search_json()
@@ -48,12 +44,13 @@ easy_ai.py
 │  ├─ _enable_openai_native_search() / _parse_openai_native_search_response()
 │  ├─ OpenAIProtocol / AnthropicProtocol / GeminiProtocol / PROTOCOLS
 │  └─ _run_third_search_loop()
-├─ HTTP 生命周期、配置检查与数据库
+├─ 配置管理、HTTP 生命周期与 SQLite 仓储
+│  ├─ _CONFIG_FILENAME / _TOML_KEY_MAP / _REQUIRED_CONFIG_KEYS / _MODEL_REQUIRED_FIELDS
+│  ├─ AppConfig（from_dict / from_toml / validate / is_group_allowed）/ config / load_config()
 │  ├─ driver / _http_session / init_http_session() / close_http_session() / get_http_session()
-│  ├─ validate_configuration()
-│  ├─ MESSAGE_DEDUP_WINDOW / _connect_db() / init_db() / insert_messages_batch() / insert_message_to_db() / insert_reply_stats()
-│  └─ _load_history_rows() / _load_rows_after() / _load_user_display_map()
-│     / _format_history_lines() / _format_history_text() / _format_reply_prefix()
+│  ├─ MESSAGE_DEDUP_WINDOW / ChatDatabase（init / close / insert_messages_batch / insert_message / insert_reply_stats / get_message_row_id / load_history_rows / load_rows_after / load_user_display_map / count_recent_messages）/ chat_db
+│  ├─ startup() / shutdown()
+│  └─ _format_history_lines() / _format_history_text() / _format_reply_prefix()
 ├─ 动态历史条数与连续对话会话
 │  ├─ HISTORY_MIN_LIMIT / HISTORY_MAX_LIMIT / HISTORY_DEFAULT_LIMIT / SESSION_MAX_HISTORY
 │  └─ _group_session / _get_group_session() / get_dynamic_history_length()
@@ -74,37 +71,37 @@ easy_ai.py
 
 ```text
 NoneBot 生命周期与事件
-├─ 启动阶段
+├─ 启动阶段：startup()
+│  ├─ load_config()：读取同目录 config.toml、校验配置键与配置值后原子替换为不可变 AppConfig，失败抛 ConfigError 终止启动（模型 api_key 为空不阻断启动）
 │  ├─ init_http_session()：创建插件级共享 aiohttp.ClientSession
-│  ├─ validate_configuration()：检查模型与第三方搜索配置，仅记日志不阻断启动
-│  └─ init_db()：开启 SQLite WAL 模式并建表与索引
+│  └─ chat_db.init()：建立持久化 SQLite 连接（WAL + synchronous=NORMAL），建表与索引
 ├─ Bot 连接：sync_history_on_startup()
 │  ├─ 获取机器人 QQ 昵称写入 _bot_nickname
-│  └─ 遍历 ALLOWED_GROUPS 拉取近期群史 → 解析 → 跳过机器人自身快速回复 → insert_messages_batch() 单事务落库
-├─ 关闭阶段：close_http_session()
+│  └─ 遍历 config.allowed_groups 拉取近期群史 → 解析 → 跳过机器人自身快速回复 → chat_db.insert_messages_batch() 单事务落库
+├─ 关闭阶段：shutdown()（关闭共享 HTTP 会话与持久化 SQLite 连接）
 ├─ 普通群消息：record_chat_history()（priority=1, block=False）
 │  ├─ 非群聊或非白名单群 → 返回
 │  ├─ is_message_to_bot() 为真 → 返回（交由 chat_handler 写入，不重复落库）
-│  └─ parse_message_content() → insert_message_to_db()
+│  └─ parse_message_content() → chat_db.insert_message()
 └─ 针对机器人的群消息：handle_ai_chat()（rule=is_message_to_bot, priority=50, block=True）
-   ├─ 校验白名单 → 立即将用户触发消息写入数据库
+   ├─ 校验白名单 → 使用单一 OneBotMessageParser 实例解析存储文本并写入数据库（复用 get_msg 缓存）
    ├─ 检查是否存在手动 @ 机器人的消息段（has_at）；不存在则直接 finish()
    ├─ select_model()：按纯文本前缀选模型与严肃/随性模式
-   ├─ extract_ai_content()：解析富文本与视觉附件，仅从顶层首个非空 text 段去除模型前缀
+   ├─ 同一 OneBotMessageParser 实例解析 AI 富文本与视觉附件，仅从顶层首个非空 text 段去除模型前缀
    ├─ 空输入校验（回复“何意味”）与视觉能力校验
-   ├─ ENABLE_QUICK_ACK 开启时发送快速回复（is_finish=False，不入库）
+   ├─ config.enable_quick_ack 开启时发送快速回复（is_finish=False，不入库）
    ├─ chat_service.complete()
    │  ├─ 校验 selection.api_type ∈ PROTOCOLS
    │  ├─ resolve_visuals() → apply_visual_placeholders()
    │  ├─ build_prompts()
-   │  │  ├─ 持 GroupSession.lock 读取并更新单群会话状态（窗口内且累计 <= SESSION_MAX_HISTORY 则延续）
-   │  │  ├─ 延续：_load_rows_after() 增量追加并仅格式化增量行；新对话：get_dynamic_history_length() → _load_history_rows()
+   │  │  ├─ 持 GroupSession.lock 读取并更新单群会话状态（窗口内且累计 <= SESSION_MAX_HISTORY 则延续；并发乱序时从快照切片且不回退水印）
+   │  │  ├─ 延续：chat_db.load_rows_after() 增量追加并仅格式化增量行；新对话：get_dynamic_history_length() → chat_db.load_history_rows()
    │  │  ├─ GroupSession.commit() 提交快照、已格式化前缀行、水印与 last_bot_ts，并返回本轮 is_cache_extended
    │  │  └─ 组装 system_prompt 与 final_prompt（有视觉时在历史之后插入视觉说明）
    │  ├─ build_model_request()：通过 PROTOCOLS[api_type] 组装请求与工具声明
    │  ├─ send_model_request()：发送首轮，按是否启用第三方搜索进入 _run_third_search_loop() 或 protocol.parse_reply()
    │  └─ 空正文兜底为“（模型API拒绝回复）”，记录耗时并返回 ChatCompletion
-   ├─ insert_reply_stats()：将本次正式回复的 Token 与耗时写入 reply_stats
+   ├─ chat_db.insert_reply_stats()：将本次正式回复的 Token 与耗时写入 reply_stats
    ├─ _format_reply_prefix() 拼接回复头 + 正文
    └─ send_and_save(is_finish=True, fallback_msg=...)：超时重发收口，失败改发带原因的备用提示，成功送达后入库并 finish()
 ```
@@ -124,9 +121,9 @@ NoneBot 生命周期与事件
 
 核心约束：
 
-- **同事务写入**：`insert_messages_batch()` / `insert_message_to_db()` 在同一事务内依次执行 `group_{id}` 的窗口去重写入（同 `message_id` 与 `user_id` 在 `MESSAGE_DEDUP_WINDOW` 内跳过重复记录）与 `user_info` / `user_group_info` 的单调时间戳 UPSERT（仅当写入时间戳不小于已有记录时更新）；异常只记日志不抛向事件层。启动同步按群单事务批量写入。
+- **持久连接与同事务写入**：`ChatDatabase` 维护单长连接（WAL + `synchronous=NORMAL`）与异步串行锁，并在 `shutdown()` 关闭。`insert_messages_batch()` / `insert_message()` 在同一事务内依次执行 `group_{id}` 的窗口去重写入（同 `message_id` 与 `user_id` 在 `MESSAGE_DEDUP_WINDOW` 内跳过重复记录，按 `total_changes` 差值返回实际写入条数）与 `user_info` / `user_group_info` 的单调时间戳 UPSERT（仅当写入时间戳不小于已有记录时更新）；异常回滚并只记日志不抛向事件层。启动同步按群单事务批量写入。
 - **快速回复不入库**：`send_and_save()` 仅在 `is_finish=True` 且拿到 `message_id` 时写库；`sync_history_on_startup()` 同步群史时通过 `_is_quick_ack_content()` 跳过机器人自身发出的快速回复，判断规则直接绑定 `QUICK_ACK_TEMPLATE`。
-- **`id` 顺序与上界**：历史查询（`_load_history_rows`）和增量追加（`_load_rows_after`）均以自增主键 `id` 为顺序和边界，上界限定为当前提问 `message_id` 对应的最新 `id`（严格小于该 `id`）。
+- **`id` 顺序与上界**：历史查询（`chat_db.load_history_rows`）和增量追加（`chat_db.load_rows_after`）均以自增主键 `id` 为顺序和边界，上界限定为当前提问 `message_id` 对应的最新 `id`（严格小于该 `id`）。
 - **`reply_stats` 口径**：仅记录正式 AI 回复（含第三方搜索多轮累计 Token），不包含前置动态历史模型（`get_dynamic_history_length`）的 Token，也不包含校验拦截或请求失败的调用；写入在 `complete()` 完成后、`send_and_save()` 之前执行，异常只记日志不阻断回复。
 
 ---
@@ -141,7 +138,7 @@ NoneBot 生命周期与事件
 ### 4.2 会话缓存（`GroupSession`）
 - 每群维护一个进程内 `GroupSession`，包含按群独立的 `asyncio.Lock`、基础历史行 `base_rows`、已格式化历史行 `formatted_lines`、`watermark_id` 与 `last_bot_ts`。
 - 当会话处于 `CONTEXT_CACHE_WINDOW` 内且累计历史 `<= SESSION_MAX_HISTORY`（600）时，以增量方式追加 `id > watermark_id` 的新消息并仅格式化增量行，原有历史前缀保持不变；否则触发 `get_dynamic_history_length()`（经 `idx_group_{id}_timestamp` 索引单行聚合统计，区间 50～300，默认 80）开启新会话。
-- `build_prompts()` 在持有 `GroupSession.lock` 期间完成延续判定、历史读取与 `commit()`，并将本轮 `is_cache_extended` 作为返回值直接传递给 `complete()`。
+- `build_prompts()` 在持有 `GroupSession.lock` 期间完成延续判定、历史读取与 `commit()`，并将本轮 `is_cache_extended` 作为返回值直接传递给 `complete()`；若并发请求乱序进入（`watermark_id >= trigger_id`），直接从已有快照截取严格早于 `trigger_id` 的历史而不回退会话水印。
 - 视觉附件提示位于 `final_prompt` 的历史区块之后、当前提问之前，`system_prompt` 与历史区块前缀不随视觉附件变化。
 
 ### 4.3 三协议与第三方搜索
@@ -168,7 +165,7 @@ NoneBot 生命周期与事件
 `tests/` 通过 `tests/conftest.py` 注入最小 NoneBot 桩，不依赖真实框架与网络：
 
 ```bash
-python -m py_compile easy_ai.py pz.py
+python -m py_compile easy_ai.py
 git diff --check
 python -m pytest
 python -m coverage run -m pytest && python -m coverage report -m easy_ai.py
@@ -192,4 +189,4 @@ python -m coverage run -m pytest && python -m coverage report -m easy_ai.py
 | `test_select_model.py` | 模型前缀选择、`is_message_to_bot` |
 | `test_chat_service.py` | `ChatService.complete` 端到端（含耗时、Token 与分流） |
 | `test_handlers.py` | 启动同步（过滤快速回复）、被动记录、`handle_ai_chat` 与统计落库 |
-| `test_config_lifecycle.py` | 启动配置检查（模型与第三方搜索）、HTTP 会话生命周期 |
+| `test_config_lifecycle.py` | `AppConfig` 从 `config.toml` 加载与强校验、示例配置校验、启动/关闭生命周期与 HTTP 会话 |

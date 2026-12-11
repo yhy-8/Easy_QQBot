@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 
 import easy_ai as ea
-from conftest import FakeBot, FakeEvent, MessageSegment, run
+from conftest import FakeBot, FakeEvent, MessageSegment, patch_config, run
 from nonebot.adapters.onebot.v11 import Event
 
 GROUP = 10001
@@ -16,8 +16,8 @@ GROUP = 10001
 # --------------------------------------------------------------------------
 def test_default_selection():
     sel = ea.ChatService.select_model("你好")
-    assert sel.config is ea.MODELS_CONFIG["default"]
-    assert sel.mode == ea.DEFAULT_MODE
+    assert sel.config is ea.config.models_config["default"]
+    assert sel.mode == ea.config.default_mode
     assert sel.prefix_to_remove == ""
 
 
@@ -34,39 +34,39 @@ def test_default_selection():
 )
 def test_prefix_selection(text, key, mode, prefix):
     sel = ea.ChatService.select_model(text)
-    assert sel.config is ea.MODELS_CONFIG[key]
+    assert sel.config is ea.config.models_config[key]
     assert sel.mode == mode
     assert sel.prefix_to_remove == prefix
 
 
 def test_unknown_prefix_falls_back():
     sel = ea.ChatService.select_model("/Z 你好")
-    assert sel.config is ea.MODELS_CONFIG["default"]
+    assert sel.config is ea.config.models_config["default"]
     assert sel.prefix_to_remove == ""
 
 
 def test_prefix_must_be_at_start():
     sel = ea.ChatService.select_model("前面 /A 你好")
     assert sel.prefix_to_remove == ""
-    assert sel.config is ea.MODELS_CONFIG["default"]
+    assert sel.config is ea.config.models_config["default"]
 
 
 def test_lowercase_only_keys_do_not_participate(monkeypatch):
-    configs = {"default": dict(ea.MODELS_CONFIG["default"])}
-    configs["lower"] = dict(ea.MODELS_CONFIG["default"], name="lower")
-    monkeypatch.setattr(ea, "MODELS_CONFIG", configs)
+    configs = {"default": dict(ea.config.models_config["default"])}
+    configs["lower"] = dict(ea.config.models_config["default"], name="lower")
+    patch_config(monkeypatch, models_config=configs)
     sel = ea.ChatService.select_model("/lower 你好")
     assert sel.config is configs["default"]
 
 
 def test_prefix_order_is_insertion_order(monkeypatch):
-    base = dict(ea.MODELS_CONFIG["default"])
+    base = dict(ea.config.models_config["default"])
     configs = {
         "default": dict(base),
         "A": dict(base, name="A"),
         "AB": dict(base, name="AB"),
     }
-    monkeypatch.setattr(ea, "MODELS_CONFIG", configs)
+    patch_config(monkeypatch, models_config=configs)
     # 短前缀先命中（现有实现按字典插入顺序 break）
     sel = ea.ChatService.select_model("/AB 你好")
     assert sel.config["name"] == "A"

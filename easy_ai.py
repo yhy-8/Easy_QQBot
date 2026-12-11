@@ -7,94 +7,12 @@ import base64
 import json
 import random
 import time
+import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 from nonebot import on_message, get_driver, logger
 from nonebot.adapters.onebot.v11 import Bot, Event, MessageSegment, GroupMessageEvent
 from nonebot.exception import FinishedException
-
-# ================= 配置区域 =================
-# ===== 基础配置 =====
-ALLOWED_GROUPS = [12345678] #白名单群
-DB_PATH = "/qqbot/chat_history.db"  # SQLite 数据库文件路径
-ENABLE_QUICK_ACK = True             # 是否开启收到提问后立刻回复“Waiting……”的提示 (True/False)
-
-ENABLE_AI_HISTORY_DECISION = True  # 是否开启 AI 动态决定历史记录条数 (True/False)
-DYNAMIC_HISTORY_MODEL = "default"   # 决定上下文条数的模型标识 (对应 MODELS_CONFIG 中的键名，如 "default", "A")
-
-DYNAMIC_HISTORY_TIMEOUT = 30  # 动态决定历史记录条数(前置AI)的超时时间（秒）
-AI_CHAT_TIMEOUT = 120         # 正式聊天(正式AI)的超时时间（秒）
-SEND_RETRY_TIMEOUT = 10       # 单条消息发送总超时（秒）：期间重试，超时判定为发送失败（如敏感词被拦截）
-SEND_RETRY_INTERVAL = 2       # 发送失败后的重试间隔（秒）：须小于 SEND_RETRY_TIMEOUT，否则窗口内只会尝试一次
-CONTEXT_CACHE_WINDOW = 3600   # 会话延续窗口（秒）：该时长内存在 bot 对话则延续会话并增量追加，不重新决策
-
-# 图片本地缓存目录配置
-# 1. 如果代码和 NapCat 在同一台电脑/同一个 Docker 容器内，请保持留空 ""，程序会自动读取绝对路径。
-# 2. 如果是跨 Docker 容器部署，导致路径不通，请在此填入挂载到当前容器的绝对路径（例如 "/napcat/xxx/images"）
-IMAGE_BASE_DIR = ""
-
-DEFAULT_MODE = "casual"  # 无前缀时默认模式: "serious"(严肃) 或 "casual"(随性)
-
-# ===== 第三方搜索配置 =====
-ENABLE_THIRD_SEARCH = False          # 第三方搜索总开关 (True/False)，仅当模型无原生搜索时生效
-THIRD_SEARCH_PROVIDER = "bocha"      # 当前启用的第三方搜索服务 (对应 THIRD_SEARCH_CONFIGS 中的键名，如 "bocha", "deepseek")
-THIRD_SEARCH_TIMEOUT = 30            # 第三方搜索请求超时时间（秒）
-MAX_SEARCH_ROUNDS = 3                # 最大搜索轮数；小于等于0时不提供第三方搜索工具
-THIRD_SEARCH_CONFIGS = {
-    "bocha": {
-        "api_key": "",
-        "api_url": "https://api.bocha.cn/v1/web-search",
-        "default_count": 25,
-        "default_summary": True,
-    },
-    "deepseek": {
-        "api_key": "",
-        "api_url": "https://api.deepseek.com/v1/tools/search",
-        "default_count": 10,
-        "default_need_content": False,
-        "localization": "",
-    },
-}
-
-# ===== 模型配置 =====
-MODELS_CONFIG = {
-    "default": {
-        "api_key": "",
-        "api_url": "https://api.deepseek.com/anthropic",
-        "name": "ds-v4.1-flash",
-        "api_type": "anthropic",
-        "model_id": "deepseek-flash",  # DeepSeek 需要在 body 传入这个
-        "vision": True,
-        "search": True
-    },
-    "A": {
-        "api_key": "",
-        "api_url": "https://api.deepseek.com/anthropic",
-        "name": "ds-v4-pro",
-        "api_type": "anthropic",
-        "model_id": "deepseek-v4-pro",
-        "vision": False,
-        "search": True
-    },
-    "B": {
-        "api_key": "",
-        "api_url": "https://xxxxxx/v1beta/models",
-        "name": "gemini-3-flash",
-        "api_type": "gemini",
-        "model_id": "gemini-3-flash-preview",
-        "vision": True,
-        "search": True
-    },
-    "C": {
-        "api_key": "",
-        "api_url": "https://xxxxxx/v1beta/models",
-        "name": "gemini-3.1-pro",
-        "api_type": "gemini",
-        "model_id": "gemini-3.1-pro-preview",
-        "vision": True,
-        "search": True
-    }
-}
 
 # ================= 提示词与内部模板 =================
 # 注意：{bot_identity} 会在运行时被替换，格式为 "群昵称（QQ昵称：aaa）" 或仅昵称（两者相同时）
@@ -287,7 +205,7 @@ class GroupSession:
         ts = int(datetime.datetime.now().timestamp()) if now_ts is None else now_ts
         return (
             self.active
-            and (ts - self.last_bot_ts <= CONTEXT_CACHE_WINDOW)
+            and (ts - self.last_bot_ts <= config.context_cache_window)
             and len(self.base_rows) <= SESSION_MAX_HISTORY
         )
 
@@ -296,9 +214,12 @@ class GroupSession:
         self.base_rows = rows
         self.formatted_lines = list(formatted_lines) if formatted_lines is not None else []
         self.active = True
-        if rows:
-            self.watermark_id = rows[-1][4]
+        self.watermark_id = rows[-1][4] if rows else 0
         self.last_bot_ts = int(datetime.datetime.now().timestamp())
+
+
+class ConfigError(RuntimeError):
+    """配置文件缺失、解析失败或关键配置项非法。"""
 
 
 class UnsupportedAPITypeError(ValueError):
@@ -306,12 +227,28 @@ class UnsupportedAPITypeError(ValueError):
 
 
 class ModelHTTPError(RuntimeError):
-    """正式模型首轮请求返回非 200。"""
+    """模型请求返回非 200 状态码。"""
 
 
 # ========== 通用辅助函数 ==========
 def _safe_nonneg_int(value: object) -> int:
     return value if type(value) is int and value > 0 else 0
+
+
+def _is_positive_number(value: object) -> bool:
+    return not isinstance(value, bool) and isinstance(value, (int, float)) and value > 0
+
+
+def _format_timestamp(ts: object, fmt: str, fallback: str | None = None) -> str:
+    try:
+        return datetime.datetime.fromtimestamp(int(ts)).strftime(fmt)
+    except (ValueError, OSError, OverflowError, TypeError):
+        return str(ts) if fallback is None else fallback
+
+
+def _normalize_user_id(user_id: object) -> int | str:
+    text = str(user_id)
+    return int(text) if text.isdigit() else text
 
 
 def _format_display_name(qq_nickname: str, group_nickname: str = "") -> str:
@@ -457,7 +394,7 @@ async def _post_search_json(
                 url,
                 headers=headers,
                 json=body,
-                timeout=THIRD_SEARCH_TIMEOUT
+                timeout=aiohttp.ClientTimeout(total=config.third_search_timeout),
         ) as resp:
             if resp.status != 200:
                 error_body = await resp.text()
@@ -820,36 +757,36 @@ SEARCH_PROVIDERS = {
 
 def _get_active_search_provider() -> tuple[type | None, dict | None]:
     """返回当前生效的 (SearchProvider类, 对应配置字典)；未启用或配置不全时返回 (None, None)。"""
-    if not ENABLE_THIRD_SEARCH or MAX_SEARCH_ROUNDS <= 0:
+    if not config.enable_third_search or config.max_search_rounds <= 0:
         return None, None
-    provider = SEARCH_PROVIDERS.get(THIRD_SEARCH_PROVIDER)
-    config = THIRD_SEARCH_CONFIGS.get(THIRD_SEARCH_PROVIDER)
-    if provider is None or not _has_api_key(config):
+    provider = SEARCH_PROVIDERS.get(config.third_search_provider)
+    search_cfg = config.third_search_configs.get(config.third_search_provider)
+    if provider is None or not _has_api_key(search_cfg):
         return None, None
-    return provider, config
+    return provider, search_cfg
 
 
 def _build_search_tool_spec(api_type: str) -> dict:
     """按当前启用的第三方搜索服务与目标模型协议动态生成工具声明。"""
-    provider, config = _get_active_search_provider()
-    if provider is None or config is None:
-        provider = SEARCH_PROVIDERS.get(THIRD_SEARCH_PROVIDER, BochaSearchProvider)
-        raw_cfg = THIRD_SEARCH_CONFIGS.get(THIRD_SEARCH_PROVIDER)
-        config = raw_cfg if isinstance(raw_cfg, dict) else {}
+    provider, search_cfg = _get_active_search_provider()
+    if provider is None or search_cfg is None:
+        provider = SEARCH_PROVIDERS.get(config.third_search_provider, BochaSearchProvider)
+        raw_cfg = config.third_search_configs.get(config.third_search_provider)
+        search_cfg = raw_cfg if isinstance(raw_cfg, dict) else {}
     protocol = PROTOCOLS.get(api_type, OpenAIProtocol)
     return protocol.build_tool_spec(
         SEARCH_TOOL_NAME,
         SEARCH_TOOL_DESCRIPTION,
-        provider.tool_parameters(config),
+        provider.tool_parameters(search_cfg),
     )
 
 
 async def _dispatch_web_search(args: dict) -> tuple[str, int]:
     """把模型发出的 web_search 参数分发到当前启用的第三方搜索提供方。"""
-    provider, config = _get_active_search_provider()
-    if provider is None or config is None:
+    provider, search_cfg = _get_active_search_provider()
+    if provider is None or search_cfg is None:
         return "当前未配置可用的第三方搜索服务", 0
-    return await provider.run_tool_call(args, config)
+    return await provider.run_tool_call(args, search_cfg)
 
 
 # ========== 模型协议适配层（OpenAI / Anthropic / Gemini） ==========
@@ -1357,6 +1294,10 @@ class AnthropicProtocol:
         ]
         if not tool_uses:
             return 0
+        for index, block in enumerate(tool_uses, 1):
+            tool_id = block.get("id")
+            if not isinstance(tool_id, str) or not tool_id.strip():
+                raise ValueError(f"第 {index} 个 tool_use 缺少有效的 id")
         messages.append({"role": "assistant", "content": list(content_blocks)})
 
         async def _run_block(block: dict) -> tuple[dict, int]:
@@ -1694,8 +1635,9 @@ async def _run_third_search_loop(
 
     total_search_count = await protocol.execute_tool_calls(history, initial_data)
     reply_text = ""
-    for round_num in range(MAX_SEARCH_ROUNDS):
-        is_last = (round_num == MAX_SEARCH_ROUNDS - 1)
+    max_rounds = config.max_search_rounds
+    for round_num in range(max_rounds):
+        is_last = (round_num == max_rounds - 1)
         next_payload = protocol.build_followup_payload(
             model_id, system_prompt, history, is_last
         )
@@ -1703,10 +1645,10 @@ async def _run_third_search_loop(
                 api_url,
                 headers=headers,
                 json=next_payload,
-                timeout=AI_CHAT_TIMEOUT
+                timeout=aiohttp.ClientTimeout(total=config.ai_chat_timeout),
         ) as next_resp:
             if next_resp.status != 200:
-                raise Exception(await next_resp.text())
+                raise ModelHTTPError(await next_resp.text())
             current_data = await next_resp.json()
             total_usage = total_usage + protocol.extract_usage(current_data)
 
@@ -1723,12 +1665,225 @@ async def _run_third_search_loop(
     )
 
 
-# ========== HTTP 生命周期、配置检查与数据库 ==========
+# ========== 配置管理、HTTP 生命周期与 SQLite 仓储 ==========
+_CONFIG_FILENAME = "config.toml"
+_TOML_KEY_MAP: dict[str, str] = {
+    "ALLOWED_GROUPS": "allowed_groups",
+    "DB_PATH": "db_path",
+    "ENABLE_QUICK_ACK": "enable_quick_ack",
+    "ENABLE_AI_HISTORY_DECISION": "enable_ai_history_decision",
+    "DYNAMIC_HISTORY_MODEL": "dynamic_history_model",
+    "DYNAMIC_HISTORY_TIMEOUT": "dynamic_history_timeout",
+    "AI_CHAT_TIMEOUT": "ai_chat_timeout",
+    "SEND_RETRY_TIMEOUT": "send_retry_timeout",
+    "SEND_RETRY_INTERVAL": "send_retry_interval",
+    "CONTEXT_CACHE_WINDOW": "context_cache_window",
+    "IMAGE_BASE_DIR": "image_base_dir",
+    "DEFAULT_MODE": "default_mode",
+    "ENABLE_THIRD_SEARCH": "enable_third_search",
+    "THIRD_SEARCH_PROVIDER": "third_search_provider",
+    "THIRD_SEARCH_TIMEOUT": "third_search_timeout",
+    "MAX_SEARCH_ROUNDS": "max_search_rounds",
+    "THIRD_SEARCH_CONFIGS": "third_search_configs",
+    "MODELS_CONFIG": "models_config",
+}
+_REQUIRED_CONFIG_KEYS = frozenset(_TOML_KEY_MAP)
+_MODEL_REQUIRED_FIELDS = frozenset({
+    "api_key", "api_url", "name", "api_type", "model_id", "vision", "search"
+})
+
+
+@dataclass(frozen=True)
+class AppConfig:
+    """不可变运行时配置：启动时从同目录 config.toml 原子加载并强校验。"""
+    allowed_groups: tuple[int, ...] = ()
+    db_path: str = ""
+    enable_quick_ack: bool = True
+    enable_ai_history_decision: bool = True
+    dynamic_history_model: str = ""
+    dynamic_history_timeout: int | float = 0
+    ai_chat_timeout: int | float = 0
+    send_retry_timeout: int | float = 0
+    send_retry_interval: int | float = 0
+    context_cache_window: int | float = 0
+    image_base_dir: str = ""
+    default_mode: str = ""
+    enable_third_search: bool = False
+    third_search_provider: str = ""
+    third_search_timeout: int | float = 0
+    max_search_rounds: int = 0
+    third_search_configs: dict[str, dict] = field(default_factory=dict)
+    models_config: dict[str, dict] = field(default_factory=dict)
+    allowed_groups_set: frozenset[int] = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        groups = self.allowed_groups
+        group_set = (
+            frozenset(groups)
+            if isinstance(groups, (list, tuple)) and all(type(g) is int for g in groups)
+            else frozenset()
+        )
+        object.__setattr__(self, "allowed_groups_set", group_set)
+
+    def is_group_allowed(self, group_id: int) -> bool:
+        return group_id in self.allowed_groups_set
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "AppConfig":
+        kwargs = {}
+        for toml_key, attr_name in _TOML_KEY_MAP.items():
+            val = data[toml_key]
+            if attr_name == "allowed_groups" and isinstance(val, list):
+                val = tuple(val)
+            kwargs[attr_name] = val
+        return cls(**kwargs)
+
+    @classmethod
+    def from_toml(cls, config_path: Path | str | None = None) -> "AppConfig":
+        """从插件同目录（或显式路径）读取、校验并返回冻结的 AppConfig；任一环节失败均抛 ConfigError。"""
+        path = Path(config_path) if config_path is not None else Path(__file__).with_name(_CONFIG_FILENAME)
+        if not path.is_file():
+            msg = f"未找到配置文件: {path}（请参考 config.toml.example 在同目录下创建 {_CONFIG_FILENAME}）"
+            logger.error(f"[AI Chat] {msg}")
+            raise ConfigError(msg)
+
+        try:
+            with path.open("rb") as fp:
+                data = tomllib.load(fp)
+        except (OSError, tomllib.TOMLDecodeError) as e:
+            msg = f"读取或解析配置文件失败（{path}）: {e}"
+            logger.error(f"[AI Chat] {msg}")
+            raise ConfigError(msg) from e
+
+        missing = sorted(_REQUIRED_CONFIG_KEYS - set(data))
+        unknown = sorted(set(data) - _REQUIRED_CONFIG_KEYS)
+        if missing or unknown:
+            parts = []
+            if missing:
+                parts.append(f"缺少必填配置项: {', '.join(missing)}")
+            if unknown:
+                parts.append(f"包含未识别的配置项: {', '.join(unknown)}")
+            msg = f"配置文件（{path}）校验失败：" + "；".join(parts)
+            logger.error(f"[AI Chat] {msg}")
+            raise ConfigError(msg)
+
+        cfg = cls.from_dict(data)
+        cfg.validate()
+        logger.info(f"[AI Chat] 已加载配置文件: {path}")
+        return cfg
+
+    def validate(self) -> None:
+        """强校验易导致启动异常或静默失效的配置项；存在错误直接抛 ConfigError 终止启动。"""
+        errors: list[str] = []
+
+        if (
+                not isinstance(self.allowed_groups, (list, tuple))
+                or not self.allowed_groups
+                or not all(type(g) is int for g in self.allowed_groups)
+        ):
+            errors.append("ALLOWED_GROUPS 必须为非空整数群号列表")
+        if not isinstance(self.db_path, str) or not self.db_path.strip():
+            errors.append("DB_PATH 必须为非空路径字符串")
+        if self.default_mode not in MODE_PROMPTS:
+            errors.append(f"DEFAULT_MODE={self.default_mode!r} 不在 MODE_PROMPTS 中")
+        if not isinstance(self.image_base_dir, str):
+            errors.append("IMAGE_BASE_DIR 必须为字符串")
+
+        for label, attr in (
+                ("ENABLE_QUICK_ACK", "enable_quick_ack"),
+                ("ENABLE_AI_HISTORY_DECISION", "enable_ai_history_decision"),
+                ("ENABLE_THIRD_SEARCH", "enable_third_search"),
+        ):
+            if not isinstance(getattr(self, attr), bool):
+                errors.append(f"{label} 必须为布尔值")
+
+        for label, attr in (
+                ("DYNAMIC_HISTORY_TIMEOUT", "dynamic_history_timeout"),
+                ("AI_CHAT_TIMEOUT", "ai_chat_timeout"),
+                ("SEND_RETRY_TIMEOUT", "send_retry_timeout"),
+                ("SEND_RETRY_INTERVAL", "send_retry_interval"),
+                ("THIRD_SEARCH_TIMEOUT", "third_search_timeout"),
+        ):
+            val = getattr(self, attr)
+            if not _is_positive_number(val):
+                errors.append(f"{label}={val!r} 必须为正数")
+        if (
+                _is_positive_number(self.send_retry_interval)
+                and _is_positive_number(self.send_retry_timeout)
+                and self.send_retry_interval >= self.send_retry_timeout
+        ):
+            errors.append("SEND_RETRY_INTERVAL 必须小于 SEND_RETRY_TIMEOUT")
+        if (
+                isinstance(self.context_cache_window, bool)
+                or not isinstance(self.context_cache_window, (int, float))
+                or self.context_cache_window < 0
+        ):
+            errors.append(f"CONTEXT_CACHE_WINDOW={self.context_cache_window!r} 必须为非负数")
+        if isinstance(self.max_search_rounds, bool) or not isinstance(self.max_search_rounds, int):
+            errors.append(f"MAX_SEARCH_ROUNDS={self.max_search_rounds!r} 必须为整数")
+
+        if not isinstance(self.models_config, dict) or "default" not in self.models_config:
+            errors.append("MODELS_CONFIG 必须为表结构且包含 default 模型")
+        else:
+            if self.dynamic_history_model not in self.models_config:
+                errors.append(
+                    f"DYNAMIC_HISTORY_MODEL={self.dynamic_history_model!r} 不在 MODELS_CONFIG 中"
+                )
+            for model_key, model_cfg in self.models_config.items():
+                if not isinstance(model_cfg, dict):
+                    errors.append(f"MODELS_CONFIG.{model_key} 必须为表结构")
+                    continue
+                missing_fields = sorted(_MODEL_REQUIRED_FIELDS - set(model_cfg))
+                if missing_fields:
+                    errors.append(f"模型 {model_key!r} 缺少配置字段: {', '.join(missing_fields)}")
+                if "api_type" in model_cfg and model_cfg["api_type"] not in PROTOCOLS:
+                    errors.append(f"模型 {model_key!r} 使用未知 api_type={model_cfg['api_type']!r}")
+
+        if not isinstance(self.third_search_configs, dict):
+            errors.append("THIRD_SEARCH_CONFIGS 必须为表结构")
+        elif self.enable_third_search is True:
+            if (
+                    isinstance(self.max_search_rounds, int)
+                    and not isinstance(self.max_search_rounds, bool)
+                    and self.max_search_rounds <= 0
+            ):
+                errors.append(
+                    f"已开启第三方搜索但 MAX_SEARCH_ROUNDS={self.max_search_rounds}，必须大于 0"
+                )
+            if self.third_search_provider not in SEARCH_PROVIDERS:
+                errors.append(f"THIRD_SEARCH_PROVIDER={self.third_search_provider!r} 未注册")
+            else:
+                search_cfg = self.third_search_configs.get(self.third_search_provider)
+                if not _has_api_key(search_cfg):
+                    errors.append(f"第三方搜索 {self.third_search_provider!r} 缺少配置或 api_key")
+                elif "default_count" in search_cfg:
+                    dc = search_cfg["default_count"]
+                    if isinstance(dc, bool) or not isinstance(dc, int) or not (1 <= dc <= 50):
+                        errors.append(
+                            f"第三方搜索 {self.third_search_provider!r} 的 default_count={dc!r} 必须为 1-50 的整数"
+                        )
+
+        if errors:
+            msg = "配置校验失败：\n" + "\n".join(f"  - {err}" for err in errors)
+            logger.error(f"[AI Chat] {msg}")
+            raise ConfigError(msg)
+
+
+config: AppConfig = AppConfig()
+
+
+def load_config(config_path: Path | str | None = None) -> AppConfig:
+    """原子加载并校验配置文件，成功后替换全局只读配置实例。"""
+    global config
+    loaded = AppConfig.from_toml(config_path)
+    config = loaded
+    return loaded
+
+
 driver = get_driver()
 _http_session: aiohttp.ClientSession | None = None
 
 
-@driver.on_startup
 async def init_http_session():
     """在插件生命周期内复用一个 aiohttp 会话。"""
     global _http_session
@@ -1736,7 +1891,6 @@ async def init_http_session():
         _http_session = aiohttp.ClientSession()
 
 
-@driver.on_shutdown
 async def close_http_session():
     global _http_session
     if _http_session is not None and not _http_session.closed:
@@ -1752,349 +1906,399 @@ async def get_http_session() -> aiohttp.ClientSession:
     return _http_session
 
 
-@driver.on_startup
-async def validate_configuration():
-    """启动时报告配置问题，不修改配置或阻断启动。"""
-    if "default" not in MODELS_CONFIG:
-        logger.error("[AI Chat] MODELS_CONFIG 缺少 default 模型")
-    if DEFAULT_MODE not in MODE_PROMPTS:
-        logger.error(f"[AI Chat] DEFAULT_MODE={DEFAULT_MODE!r} 不在 MODE_PROMPTS 中")
-    if DYNAMIC_HISTORY_MODEL not in MODELS_CONFIG:
-        logger.warning(
-            f"[AI Chat] DYNAMIC_HISTORY_MODEL={DYNAMIC_HISTORY_MODEL!r} 不存在，将回退到 default"
-        )
-
-    required_fields = {
-        "api_key", "api_url", "name", "api_type", "model_id", "vision", "search"
-    }
-    for model_key, model_config in MODELS_CONFIG.items():
-        missing_fields = sorted(required_fields - set(model_config))
-        if missing_fields:
-            logger.warning(
-                f"[AI Chat] 模型 {model_key!r} 缺少配置字段: {', '.join(missing_fields)}"
-            )
-        api_type = model_config.get("api_type", "openai")
-        if api_type not in PROTOCOLS:
-            logger.warning(f"[AI Chat] 模型 {model_key!r} 使用未知 api_type={api_type!r}")
-
-    if ENABLE_THIRD_SEARCH:
-        if MAX_SEARCH_ROUNDS <= 0:
-            logger.warning(
-                f"[AI Chat] 已开启第三方搜索但 MAX_SEARCH_ROUNDS={MAX_SEARCH_ROUNDS}，第三方搜索将不会生效"
-            )
-        if THIRD_SEARCH_PROVIDER not in SEARCH_PROVIDERS:
-            logger.warning(
-                f"[AI Chat] THIRD_SEARCH_PROVIDER={THIRD_SEARCH_PROVIDER!r} 未注册"
-            )
-        else:
-            search_cfg = THIRD_SEARCH_CONFIGS.get(THIRD_SEARCH_PROVIDER)
-            if not _has_api_key(search_cfg):
-                logger.warning(
-                    f"[AI Chat] 第三方搜索 {THIRD_SEARCH_PROVIDER!r} 缺少配置或 api_key"
-                )
-            elif "default_count" in search_cfg:
-                dc = search_cfg["default_count"]
-                if isinstance(dc, bool) or not isinstance(dc, int) or not (1 <= dc <= 50):
-                    logger.warning(
-                        f"[AI Chat] 第三方搜索 {THIRD_SEARCH_PROVIDER!r} 的 default_count={dc!r} "
-                        "无效，运行时将回退到安全默认值"
-                    )
-
-
 MESSAGE_DEDUP_WINDOW = 3600  # 同群消息去重窗口（秒）：同 message_id + user_id 在窗口内视为同一条消息
 
 
-def _connect_db():
-    return aiosqlite.connect(DB_PATH, timeout=15.0)
+class ChatDatabase:
+    """持久化 SQLite 仓储：单长连接 + 异步串行锁，启用 WAL 与 synchronous=NORMAL。"""
 
+    def __init__(self) -> None:
+        self._conn: aiosqlite.Connection | None = None
+        self._conn_path: str = ""
+        self._lock = asyncio.Lock()
 
-@driver.on_startup
-async def init_db():
-    async with _connect_db() as db:
-        await db.execute("PRAGMA journal_mode=WAL;")
+    async def _ensure_conn(self) -> aiosqlite.Connection:
+        target_path = config.db_path
+        if self._conn is not None and self._conn_path != target_path:
+            await self._conn.close()
+            self._conn = None
+            self._conn_path = ""
+        if self._conn is None:
+            conn = await aiosqlite.connect(target_path, timeout=15.0)
+            try:
+                await conn.execute("PRAGMA journal_mode=WAL;")
+                await conn.execute("PRAGMA synchronous=NORMAL;")
+                await conn.execute("PRAGMA busy_timeout=15000;")
+            except Exception:
+                await conn.close()
+                raise
+            self._conn = conn
+            self._conn_path = target_path
+        return self._conn
 
-        await db.execute('''
-            CREATE TABLE IF NOT EXISTS "user_info" (
-                user_id TEXT PRIMARY KEY,
-                qq_nickname TEXT,
-                last_global_speak_time INTEGER
-            )
-        ''')
-
-        await db.execute('''
-            CREATE TABLE IF NOT EXISTS "user_group_info" (
-                user_id TEXT,
-                group_id INTEGER,
-                group_nickname TEXT,
-                last_group_speak_time INTEGER,
-                PRIMARY KEY (user_id, group_id)
-            )
-        ''')
-
-        for group_id in ALLOWED_GROUPS:
-            table_name = f"group_{group_id}"
-            await db.execute(f'''
-                CREATE TABLE IF NOT EXISTS "{table_name}" (
-                    id INTEGER PRIMARY KEY,
-                    message_id TEXT,
-                    timestamp INTEGER,
+    async def init(self) -> None:
+        Path(config.db_path).parent.mkdir(parents=True, exist_ok=True)
+        async with self._lock:
+            db = await self._ensure_conn()
+            await db.execute('''
+                CREATE TABLE IF NOT EXISTS "user_info" (
+                    user_id TEXT PRIMARY KEY,
+                    qq_nickname TEXT,
+                    last_global_speak_time INTEGER
+                )
+            ''')
+            await db.execute('''
+                CREATE TABLE IF NOT EXISTS "user_group_info" (
                     user_id TEXT,
-                    content TEXT
+                    group_id INTEGER,
+                    group_nickname TEXT,
+                    last_group_speak_time INTEGER,
+                    PRIMARY KEY (user_id, group_id)
+                )
+            ''')
+            for group_id in config.allowed_groups:
+                table_name = f"group_{group_id}"
+                await db.execute(f'''
+                    CREATE TABLE IF NOT EXISTS "{table_name}" (
+                        id INTEGER PRIMARY KEY,
+                        message_id TEXT,
+                        timestamp INTEGER,
+                        user_id TEXT,
+                        content TEXT
+                    )
+                ''')
+                await db.execute(
+                    f'CREATE INDEX IF NOT EXISTS "idx_{table_name}_timestamp" ON "{table_name}" (timestamp)'
+                )
+                await db.execute(
+                    f'CREATE INDEX IF NOT EXISTS "idx_{table_name}_dedup" '
+                    f'ON "{table_name}" (message_id, user_id, timestamp)'
+                )
+            await db.execute('''
+                CREATE TABLE IF NOT EXISTS "reply_stats" (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    timestamp INTEGER,
+                    bot_id TEXT,
+                    group_id INTEGER,
+                    user_id TEXT,
+                    trigger_message_id TEXT,
+                    model_name TEXT,
+                    model_id TEXT,
+                    mode TEXT,
+                    history_count INTEGER,
+                    image_count INTEGER,
+                    search_count INTEGER,
+                    is_cache_extended INTEGER,
+                    uncached_input_tokens INTEGER,
+                    cached_input_tokens INTEGER,
+                    output_tokens INTEGER,
+                    duration_ms INTEGER
                 )
             ''')
             await db.execute(
-                f'CREATE INDEX IF NOT EXISTS "idx_{table_name}_timestamp" ON "{table_name}" (timestamp)'
-            )
-            await db.execute(
-                f'CREATE INDEX IF NOT EXISTS "idx_{table_name}_dedup" '
-                f'ON "{table_name}" (message_id, user_id, timestamp)'
-            )
-
-        await db.execute('''
-            CREATE TABLE IF NOT EXISTS "reply_stats" (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                timestamp INTEGER,
-                bot_id TEXT,
-                group_id INTEGER,
-                user_id TEXT,
-                trigger_message_id TEXT,
-                model_name TEXT,
-                model_id TEXT,
-                mode TEXT,
-                history_count INTEGER,
-                image_count INTEGER,
-                search_count INTEGER,
-                is_cache_extended INTEGER,
-                uncached_input_tokens INTEGER,
-                cached_input_tokens INTEGER,
-                output_tokens INTEGER,
-                duration_ms INTEGER
-            )
-        ''')
-        await db.execute(
-            'CREATE INDEX IF NOT EXISTS "idx_reply_stats_timestamp" ON "reply_stats" (timestamp)'
-        )
-
-        await db.commit()
-    logger.info("[AI Chat] 数据库初始化完成")
-
-
-async def insert_messages_batch(group_id: int, records: list[tuple]) -> int:
-    """在单事务内批量写入聊天记录及用户信息，返回成功写入的条数，异常只记日志。"""
-    if group_id not in ALLOWED_GROUPS:
-        return 0
-    valid_records = [rec for rec in records if rec[5]]
-    if not valid_records:
-        return 0
-
-    table_name = f"group_{group_id}"
-    chat_rows = [
-        (
-            str(msg_id), int(timestamp), str(user_id), content,
-            str(msg_id), str(user_id),
-            int(timestamp) - MESSAGE_DEDUP_WINDOW,
-            int(timestamp) + MESSAGE_DEDUP_WINDOW,
-        )
-        for msg_id, timestamp, user_id, _qq, _grp, content in valid_records
-    ]
-    user_rows = [
-        (str(user_id), qq_nickname, int(timestamp))
-        for _mid, timestamp, user_id, qq_nickname, _grp, _content in valid_records
-    ]
-    group_user_rows = [
-        (str(user_id), int(group_id), group_nickname, int(timestamp))
-        for _mid, timestamp, user_id, _qq, group_nickname, _content in valid_records
-    ]
-    try:
-        async with _connect_db() as db:
-            await db.executemany(
-                f'''
-                INSERT INTO "{table_name}" (message_id, timestamp, user_id, content)
-                SELECT ?, ?, ?, ?
-                WHERE NOT EXISTS (
-                    SELECT 1 FROM "{table_name}"
-                    WHERE message_id = ?
-                      AND user_id = ?
-                      AND timestamp BETWEEN ? AND ?
-                )
-                ''',
-                chat_rows,
-            )
-            await db.executemany(
-                '''
-                INSERT INTO "user_info" (user_id, qq_nickname, last_global_speak_time)
-                VALUES (?, ?, ?)
-                ON CONFLICT(user_id) DO UPDATE SET
-                    qq_nickname=excluded.qq_nickname,
-                    last_global_speak_time=excluded.last_global_speak_time
-                WHERE excluded.last_global_speak_time >= user_info.last_global_speak_time
-                ''',
-                user_rows,
-            )
-            await db.executemany(
-                '''
-                INSERT INTO "user_group_info" (user_id, group_id, group_nickname, last_group_speak_time)
-                VALUES (?, ?, ?, ?)
-                ON CONFLICT(user_id, group_id) DO UPDATE SET
-                    group_nickname=excluded.group_nickname,
-                    last_group_speak_time=excluded.last_group_speak_time
-                WHERE excluded.last_group_speak_time >= user_group_info.last_group_speak_time
-                ''',
-                group_user_rows,
+                'CREATE INDEX IF NOT EXISTS "idx_reply_stats_timestamp" ON "reply_stats" (timestamp)'
             )
             await db.commit()
-        return len(valid_records)
-    except Exception as e:
-        logger.exception(f"[AI Chat] 数据库错误，异步写入失败: {e}")
-        return 0
+        logger.info("[AI Chat] 数据库初始化完成")
 
+    async def close(self) -> None:
+        async with self._lock:
+            if self._conn is not None:
+                await self._conn.close()
+                self._conn = None
+                self._conn_path = ""
 
-async def insert_message_to_db(msg_id, group_id, timestamp, user_id, qq_nickname, group_nickname, content):
-    if not content or group_id not in ALLOWED_GROUPS:
-        return
-    await insert_messages_batch(
-        group_id,
-        [(msg_id, timestamp, user_id, qq_nickname, group_nickname, content)],
-    )
+    async def insert_messages_batch(self, group_id: int, records: list[tuple]) -> int:
+        """在单事务内批量写入聊天记录及用户信息，返回实际新增写入的条数，异常回滚并只记日志。"""
+        if not config.is_group_allowed(group_id):
+            return 0
+        valid_records = [rec for rec in records if rec[5]]
+        if not valid_records:
+            return 0
 
-
-async def insert_reply_stats(
-        timestamp: int,
-        bot_id: str,
-        group_id: int,
-        user_id: str,
-        trigger_message_id: str,
-        model_name: str,
-        model_id: str,
-        mode: str,
-        history_count: int,
-        image_count: int,
-        search_count: int,
-        is_cache_extended: bool,
-        usage: TokenUsage,
-        duration_ms: int
-):
-    """记录单次正式 AI 回复的 Token 消耗与耗时统计，异常只记日志不阻断回复。"""
-    if group_id not in ALLOWED_GROUPS:
-        return
-
-    try:
-        async with _connect_db() as db:
-            await db.execute(
-                '''
-                INSERT INTO "reply_stats" (
-                    timestamp, bot_id, group_id, user_id, trigger_message_id,
-                    model_name, model_id, mode, history_count, image_count,
-                    search_count, is_cache_extended, uncached_input_tokens,
-                    cached_input_tokens, output_tokens, duration_ms
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ''',
-                (
-                    int(timestamp),
-                    str(bot_id),
-                    int(group_id),
-                    str(user_id),
-                    str(trigger_message_id),
-                    str(model_name),
-                    str(model_id),
-                    str(mode),
-                    int(history_count),
-                    int(image_count),
-                    int(search_count),
-                    1 if is_cache_extended else 0,
-                    int(usage.uncached_input_tokens),
-                    int(usage.cached_input_tokens),
-                    int(usage.output_tokens),
-                    int(duration_ms),
-                )
+        table_name = f"group_{group_id}"
+        chat_rows = [
+            (
+                str(msg_id), int(timestamp), str(user_id), content,
+                str(msg_id), str(user_id),
+                int(timestamp) - MESSAGE_DEDUP_WINDOW,
+                int(timestamp) + MESSAGE_DEDUP_WINDOW,
             )
-            await db.commit()
-    except Exception as e:
-        logger.exception(f"[AI Chat] 回复统计写入失败: {e}")
-
-
-async def _load_history_rows(group_id: int, message_id, dynamic_limit: int) -> list:
-    """取最近 dynamic_limit 条历史（严格早于本次提问 id），返回 id 升序。"""
-    table_name = f"group_{group_id}"
-    rows = []
-    try:
-        async with _connect_db() as db:
-            query = f'''
-                SELECT g.timestamp, u.qq_nickname, ug.group_nickname, g.content, g.id
-                FROM "{table_name}" g
-                LEFT JOIN user_info u ON g.user_id = u.user_id
-                LEFT JOIN user_group_info ug ON g.user_id = ug.user_id AND ug.group_id = ?
-                WHERE g.id < COALESCE(
-                      (SELECT MAX(id) FROM "{table_name}" WHERE message_id = ?),
-                      9223372036854775807
+            for msg_id, timestamp, user_id, _qq, _grp, content in valid_records
+        ]
+        user_rows = [
+            (str(user_id), qq_nickname, int(timestamp))
+            for _mid, timestamp, user_id, qq_nickname, _grp, _content in valid_records
+        ]
+        group_user_rows = [
+            (str(user_id), int(group_id), group_nickname, int(timestamp))
+            for _mid, timestamp, user_id, _qq, group_nickname, _content in valid_records
+        ]
+        try:
+            async with self._lock:
+                db = await self._ensure_conn()
+                try:
+                    before = db.total_changes
+                    await db.executemany(
+                        f'''
+                        INSERT INTO "{table_name}" (message_id, timestamp, user_id, content)
+                        SELECT ?, ?, ?, ?
+                        WHERE NOT EXISTS (
+                            SELECT 1 FROM "{table_name}"
+                            WHERE message_id = ?
+                              AND user_id = ?
+                              AND timestamp BETWEEN ? AND ?
+                        )
+                        ''',
+                        chat_rows,
                     )
-                ORDER BY g.id DESC
-                LIMIT ?
-            '''
-            async with db.execute(
-                    query,
-                    (group_id, str(message_id), dynamic_limit)
-            ) as cursor:
-                rows = await cursor.fetchall()
-    except Exception as e:
-        logger.exception(f"[AI Chat]数据库提取异常： {e}")
+                    inserted = db.total_changes - before
+                    await db.executemany(
+                        '''
+                        INSERT INTO "user_info" (user_id, qq_nickname, last_global_speak_time)
+                        VALUES (?, ?, ?)
+                        ON CONFLICT(user_id) DO UPDATE SET
+                            qq_nickname=excluded.qq_nickname,
+                            last_global_speak_time=excluded.last_global_speak_time
+                        WHERE excluded.last_global_speak_time >= user_info.last_global_speak_time
+                        ''',
+                        user_rows,
+                    )
+                    await db.executemany(
+                        '''
+                        INSERT INTO "user_group_info" (user_id, group_id, group_nickname, last_group_speak_time)
+                        VALUES (?, ?, ?, ?)
+                        ON CONFLICT(user_id, group_id) DO UPDATE SET
+                            group_nickname=excluded.group_nickname,
+                            last_group_speak_time=excluded.last_group_speak_time
+                        WHERE excluded.last_group_speak_time >= user_group_info.last_group_speak_time
+                        ''',
+                        group_user_rows,
+                    )
+                    await db.commit()
+                    return inserted
+                except Exception:
+                    await db.rollback()
+                    raise
+        except Exception as e:
+            logger.exception(f"[AI Chat] 数据库错误，异步写入失败: {e}")
+            return 0
+
+    async def insert_message(
+            self, msg_id, group_id, timestamp, user_id, qq_nickname, group_nickname, content
+    ) -> None:
+        if not content or not config.is_group_allowed(group_id):
+            return
+        await self.insert_messages_batch(
+            group_id,
+            [(msg_id, timestamp, user_id, qq_nickname, group_nickname, content)],
+        )
+
+    async def insert_reply_stats(
+            self,
+            timestamp: int,
+            bot_id: str,
+            group_id: int,
+            user_id: str,
+            trigger_message_id: str,
+            model_name: str,
+            model_id: str,
+            mode: str,
+            history_count: int,
+            image_count: int,
+            search_count: int,
+            is_cache_extended: bool,
+            usage: TokenUsage,
+            duration_ms: int
+    ) -> None:
+        """记录单次正式 AI 回复的 Token 消耗与耗时统计，异常回滚并只记日志不阻断回复。"""
+        if not config.is_group_allowed(group_id):
+            return
+        try:
+            async with self._lock:
+                db = await self._ensure_conn()
+                try:
+                    await db.execute(
+                        '''
+                        INSERT INTO "reply_stats" (
+                            timestamp, bot_id, group_id, user_id, trigger_message_id,
+                            model_name, model_id, mode, history_count, image_count,
+                            search_count, is_cache_extended, uncached_input_tokens,
+                            cached_input_tokens, output_tokens, duration_ms
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ''',
+                        (
+                            int(timestamp),
+                            str(bot_id),
+                            int(group_id),
+                            str(user_id),
+                            str(trigger_message_id),
+                            str(model_name),
+                            str(model_id),
+                            str(mode),
+                            int(history_count),
+                            int(image_count),
+                            int(search_count),
+                            1 if is_cache_extended else 0,
+                            int(usage.uncached_input_tokens),
+                            int(usage.cached_input_tokens),
+                            int(usage.output_tokens),
+                            int(duration_ms),
+                        ),
+                    )
+                    await db.commit()
+                except Exception:
+                    await db.rollback()
+                    raise
+        except Exception as e:
+            logger.exception(f"[AI Chat] 回复统计写入失败: {e}")
+
+    async def get_message_row_id(self, group_id: int, message_id) -> int | None:
+        """查询指定 message_id 在群表中的最新自增 id，不存在或异常时返回 None。"""
+        table_name = f"group_{group_id}"
+        try:
+            async with self._lock:
+                db = await self._ensure_conn()
+                async with db.execute(
+                        f'SELECT MAX(id) FROM "{table_name}" WHERE message_id = ?',
+                        (str(message_id),),
+                ) as cursor:
+                    row = await cursor.fetchone()
+                    return row[0] if row and row[0] is not None else None
+        except Exception as e:
+            logger.exception(f"[AI Chat] 查询消息 id 异常：{e}")
+            return None
+
+    async def load_history_rows(self, group_id: int, message_id, dynamic_limit: int) -> list:
+        """取最近 dynamic_limit 条历史（严格早于本次提问 id），返回 id 升序。"""
+        table_name = f"group_{group_id}"
         rows = []
-    rows.reverse()
-    return rows
+        try:
+            async with self._lock:
+                db = await self._ensure_conn()
+                query = f'''
+                    SELECT g.timestamp, u.qq_nickname, ug.group_nickname, g.content, g.id
+                    FROM "{table_name}" g
+                    LEFT JOIN user_info u ON g.user_id = u.user_id
+                    LEFT JOIN user_group_info ug ON g.user_id = ug.user_id AND ug.group_id = ?
+                    WHERE g.id < COALESCE(
+                          (SELECT MAX(id) FROM "{table_name}" WHERE message_id = ?),
+                          9223372036854775807
+                        )
+                    ORDER BY g.id DESC
+                    LIMIT ?
+                '''
+                async with db.execute(query, (group_id, str(message_id), dynamic_limit)) as cursor:
+                    rows = await cursor.fetchall()
+        except Exception as e:
+            logger.exception(f"[AI Chat]数据库提取异常： {e}")
+            rows = []
+        rows.reverse()
+        return rows
 
+    async def load_rows_after(self, group_id: int, message_id, watermark_id: int) -> list:
+        """读取 id 严格大于 watermark_id 且小于本次提问 id 的增量消息（升序）。"""
+        table_name = f"group_{group_id}"
+        try:
+            async with self._lock:
+                db = await self._ensure_conn()
+                query = f'''
+                    SELECT g.timestamp, u.qq_nickname, ug.group_nickname, g.content, g.id
+                    FROM "{table_name}" g
+                    LEFT JOIN user_info u ON g.user_id = u.user_id
+                    LEFT JOIN user_group_info ug ON g.user_id = ug.user_id AND ug.group_id = ?
+                    WHERE g.id > ?
+                      AND g.id < COALESCE(
+                            (SELECT MAX(id) FROM "{table_name}" WHERE message_id = ?),
+                            9223372036854775807
+                          )
+                    ORDER BY g.id ASC
+                '''
+                async with db.execute(query, (group_id, watermark_id, str(message_id))) as cursor:
+                    return await cursor.fetchall()
+        except Exception as e:
+            logger.exception(f"[AI Chat]数据库增量提取异常： {e}")
+            return []
 
-async def _load_rows_after(group_id: int, message_id, watermark_id: int) -> list:
-    """读取 id 严格大于 watermark_id 且小于本次提问 id 的增量消息（升序）。"""
-    table_name = f"group_{group_id}"
-    rows = []
-    try:
-        async with _connect_db() as db:
-            query = f'''
-                SELECT g.timestamp, u.qq_nickname, ug.group_nickname, g.content, g.id
-                FROM "{table_name}" g
-                LEFT JOIN user_info u ON g.user_id = u.user_id
-                LEFT JOIN user_group_info ug ON g.user_id = ug.user_id AND ug.group_id = ?
-                WHERE g.id > ?
-                  AND g.id < COALESCE(
-                        (SELECT MAX(id) FROM "{table_name}" WHERE message_id = ?),
-                        9223372036854775807
-                      )
-                ORDER BY g.id ASC
-            '''
-            async with db.execute(
-                    query,
-                    (group_id, watermark_id, str(message_id))
-            ) as cursor:
-                rows = await cursor.fetchall()
-    except Exception as e:
-        logger.exception(f"[AI Chat]数据库增量提取异常： {e}")
-        rows = []
-    return rows
+    async def load_user_display_map(self, group_id: int) -> dict[str, str]:
+        user_display_map: dict[str, str] = {}
+        try:
+            async with self._lock:
+                db = await self._ensure_conn()
+                async with db.execute(
+                        'SELECT ug.user_id, ug.group_nickname, u.qq_nickname '
+                        'FROM user_group_info ug '
+                        'LEFT JOIN user_info u ON ug.user_id = u.user_id '
+                        'WHERE ug.group_id = ?',
+                        (group_id,),
+                ) as cursor:
+                    async for uid, g_name, qq_name in cursor:
+                        user_display_map[uid] = _format_display_name(qq_name or uid, g_name or "")
+        except Exception as e:
+            logger.exception(f"[AI Chat] 群成员昵称映射提取异常：{e}")
+        return user_display_map
 
-
-async def _load_user_display_map(group_id: int) -> dict:
-    user_display_map = {}
-    try:
-        async with _connect_db() as db:
-            cursor = await db.execute(
-                'SELECT ug.user_id, ug.group_nickname, u.qq_nickname '
-                'FROM user_group_info ug '
-                'LEFT JOIN user_info u ON ug.user_id = u.user_id '
-                'WHERE ug.group_id = ?',
-                (group_id,)
+    async def count_recent_messages(
+            self, group_id: int, now_ts: int, *, for_ai: bool
+    ) -> tuple | None:
+        """按时间分桶聚合近期消息数量（固定算法查 2 小时两桶，AI 决策查 6 小时六桶）。"""
+        table_name = f"group_{group_id}"
+        if not for_ai:
+            cutoff_1h, cutoff_2h = now_ts - 3600, now_ts - 7200
+            sql = (
+                f'SELECT COUNT(*), '
+                f'COALESCE(SUM(CASE WHEN timestamp >= ? THEN 1 ELSE 0 END), 0), '
+                f'COALESCE(SUM(CASE WHEN timestamp < ? THEN 1 ELSE 0 END), 0) '
+                f'FROM "{table_name}" WHERE timestamp > ?'
             )
-            async for uid, g_name, qq_name in cursor:
-                user_display_map[uid] = _format_display_name(qq_name or uid, g_name or "")
-    except Exception as e:
-        logger.exception(f"[AI Chat] 群成员昵称映射提取异常：{e}")
-    return user_display_map
+            params: tuple = (cutoff_1h, cutoff_1h, cutoff_2h)
+        else:
+            t10m, t30m, t1h = now_ts - 600, now_ts - 1800, now_ts - 3600
+            t2h, t4h, t6h = now_ts - 7200, now_ts - 14400, now_ts - 21600
+            sql = (
+                f'SELECT COUNT(*), '
+                f'COALESCE(SUM(CASE WHEN timestamp >= ? THEN 1 ELSE 0 END), 0), '
+                f'COALESCE(SUM(CASE WHEN timestamp < ? AND timestamp >= ? THEN 1 ELSE 0 END), 0), '
+                f'COALESCE(SUM(CASE WHEN timestamp < ? AND timestamp >= ? THEN 1 ELSE 0 END), 0), '
+                f'COALESCE(SUM(CASE WHEN timestamp < ? AND timestamp >= ? THEN 1 ELSE 0 END), 0), '
+                f'COALESCE(SUM(CASE WHEN timestamp < ? AND timestamp >= ? THEN 1 ELSE 0 END), 0), '
+                f'COALESCE(SUM(CASE WHEN timestamp < ? THEN 1 ELSE 0 END), 0) '
+                f'FROM "{table_name}" WHERE timestamp > ?'
+            )
+            params = (t10m, t10m, t30m, t30m, t1h, t1h, t2h, t2h, t4h, t4h, t6h)
+
+        try:
+            async with self._lock:
+                db = await self._ensure_conn()
+                async with db.execute(sql, params) as cursor:
+                    return await cursor.fetchone()
+        except Exception as e:
+            logger.exception(f"[AI Chat] 数据库查询异常 {e}")
+            return None
+
+
+chat_db = ChatDatabase()
+
+
+@driver.on_startup
+async def startup():
+    """按顺序执行配置原子加载与校验、HTTP 会话初始化与数据库初始化。"""
+    load_config()
+    await init_http_session()
+    await chat_db.init()
+
+
+@driver.on_shutdown
+async def shutdown():
+    """关闭共享 HTTP 会话与持久化 SQLite 连接。"""
+    await close_http_session()
+    await chat_db.close()
 
 
 def _format_history_lines(rows: list, user_display_map: dict) -> list[str]:
     def convert_reply_time(match):
-        try:
-            dt_str = datetime.datetime.fromtimestamp(int(match.group(1))).strftime("%m-%d %H:%M:%S")
-        except (ValueError, OSError, OverflowError):
+        dt_str = _format_timestamp(match.group(1), "%m-%d %H:%M:%S", fallback="")
+        if not dt_str:
             return match.group(0)
         speaker = user_display_map.get(match.group(2), match.group(2))
         return f"[引用回复(时间：{dt_str}，发言人：{speaker})]"
@@ -2105,10 +2309,7 @@ def _format_history_lines(rows: list, user_display_map: dict) -> list[str]:
 
     history_lines = []
     for row in rows:
-        try:
-            msg_time = datetime.datetime.fromtimestamp(row[0]).strftime("%m-%d %H:%M")
-        except (ValueError, OSError, OverflowError, TypeError):
-            msg_time = str(row[0])
+        msg_time = _format_timestamp(row[0], "%m-%d %H:%M")
         display_name = _format_display_name(row[1] or "未知用户", row[2] or "")
         text_content = re.sub(
             r'\[引用回复\(时间：(\d+)，发言人：(.*?)\)\]',
@@ -2162,46 +2363,14 @@ async def get_dynamic_history_length(
         current_message: str = ""
 ) -> int:
     """根据近期消息密度决定新对话的历史提取条数（固定算法查 2 小时，AI 决策查 6 小时）。"""
-    table_name = f"group_{group_id}"
     now_ts = int(datetime.datetime.now().timestamp())
-
-    # 分支 1（2 小时两桶）与分支 2（6 小时六桶）共用一次覆盖索引单行聚合，无排序与全量行拉取
-    if not ENABLE_AI_HISTORY_DECISION:
-        cutoff_1h, cutoff_2h = now_ts - 3600, now_ts - 7200
-        sql = (
-            f'SELECT COUNT(*), '
-            f'COALESCE(SUM(CASE WHEN timestamp >= ? THEN 1 ELSE 0 END), 0), '
-            f'COALESCE(SUM(CASE WHEN timestamp < ? THEN 1 ELSE 0 END), 0) '
-            f'FROM "{table_name}" WHERE timestamp > ?'
-        )
-        params: tuple = (cutoff_1h, cutoff_1h, cutoff_2h)
-    else:
-        t10m, t30m, t1h = now_ts - 600, now_ts - 1800, now_ts - 3600
-        t2h, t4h, t6h = now_ts - 7200, now_ts - 14400, now_ts - 21600
-        sql = (
-            f'SELECT COUNT(*), '
-            f'COALESCE(SUM(CASE WHEN timestamp >= ? THEN 1 ELSE 0 END), 0), '
-            f'COALESCE(SUM(CASE WHEN timestamp < ? AND timestamp >= ? THEN 1 ELSE 0 END), 0), '
-            f'COALESCE(SUM(CASE WHEN timestamp < ? AND timestamp >= ? THEN 1 ELSE 0 END), 0), '
-            f'COALESCE(SUM(CASE WHEN timestamp < ? AND timestamp >= ? THEN 1 ELSE 0 END), 0), '
-            f'COALESCE(SUM(CASE WHEN timestamp < ? AND timestamp >= ? THEN 1 ELSE 0 END), 0), '
-            f'COALESCE(SUM(CASE WHEN timestamp < ? THEN 1 ELSE 0 END), 0) '
-            f'FROM "{table_name}" WHERE timestamp > ?'
-        )
-        params = (t10m, t10m, t30m, t30m, t1h, t1h, t2h, t2h, t4h, t4h, t6h)
-
-    try:
-        async with _connect_db() as db:
-            async with db.execute(sql, params) as cursor:
-                counts = await cursor.fetchone()
-    except Exception as e:
-        logger.exception(f"[AI Chat] 数据库查询异常 {e}")
-        return HISTORY_DEFAULT_LIMIT
-
+    counts = await chat_db.count_recent_messages(
+        group_id, now_ts, for_ai=config.enable_ai_history_decision
+    )
     if not counts or not counts[0]:
         return HISTORY_DEFAULT_LIMIT
 
-    if not ENABLE_AI_HISTORY_DECISION:
+    if not config.enable_ai_history_decision:
         _, count_0_to_1h, count_1_to_2h = counts
         calculated_num = count_0_to_1h + int(count_1_to_2h * random.uniform(0.5, 1.0))
         return max(HISTORY_MIN_LIMIT, min(HISTORY_MAX_LIMIT, calculated_num))
@@ -2238,12 +2407,14 @@ async def get_dynamic_history_length(
         f"仅输出一个纯数字。禁止包含任何标点符号、换行符、前缀或解释性文本！"
     )
 
-    model_config = MODELS_CONFIG.get(DYNAMIC_HISTORY_MODEL, MODELS_CONFIG["default"])
+    model_config = config.models_config.get(
+        config.dynamic_history_model, config.models_config["default"]
+    )
     api_type = model_config.get("api_type", "openai")
     protocol = PROTOCOLS.get(api_type)
     if protocol is None:
         logger.error(
-            f"[AI Chat] 前置 AI 模型 {DYNAMIC_HISTORY_MODEL!r} 使用未知 "
+            f"[AI Chat] 前置 AI 模型 {config.dynamic_history_model!r} 使用未知 "
             f"api_type={api_type!r}，无法决定历史条数，回退默认值"
         )
         return HISTORY_DEFAULT_LIMIT
@@ -2254,7 +2425,7 @@ async def get_dynamic_history_length(
                 protocol.build_url(model_config),
                 headers=protocol.build_headers(model_config["api_key"]),
                 json=protocol.build_decision_payload(model_config, prompt),
-                timeout=DYNAMIC_HISTORY_TIMEOUT
+                timeout=aiohttp.ClientTimeout(total=config.dynamic_history_timeout),
         ) as resp:
             if resp.status == 200:
                 reply = protocol.extract_text(await resp.json())
@@ -2285,6 +2456,14 @@ class OneBotMessageParser:
     def __init__(self, bot: Bot, group_id: int):
         self.bot = bot
         self.group_id = group_id
+        self._msg_cache: dict[str, dict] = {}
+        self._member_cache: dict[str, str] = {}
+
+    async def _get_msg(self, message_id) -> dict:
+        key = str(message_id)
+        if key not in self._msg_cache:
+            self._msg_cache[key] = await self.bot.get_msg(message_id=message_id)
+        return self._msg_cache[key]
 
     @staticmethod
     def _segment_type_and_data(segment) -> tuple[str, dict]:
@@ -2353,6 +2532,8 @@ class OneBotMessageParser:
             return "[@全体成员]"
         if not qq_id.isdigit():
             return f"[@{qq_id}]"
+        if qq_id in self._member_cache:
+            return self._member_cache[qq_id]
         try:
             member_info = await self.bot.get_group_member_info(
                 group_id=self.group_id,
@@ -2363,14 +2544,16 @@ class OneBotMessageParser:
                 member_info.get("nickname") or qq_id,
                 member_info.get("card") or ""
             )
-            return f"[@{display}]"
+            formatted = f"[@{display}]"
+            self._member_cache[qq_id] = formatted
+            return formatted
         except Exception:
             return f"[@{qq_id}]"
 
     async def _render_storage_segment(self, seg_type: str, seg_data: dict) -> str:
         if seg_type == "reply":
             try:
-                reply_msg = await self.bot.get_msg(message_id=seg_data.get("id"))
+                reply_msg = await self._get_msg(seg_data.get("id"))
                 reply_time = reply_msg.get("time")
                 reply_user_id = str(reply_msg.get("sender", {}).get("user_id", "未知"))
                 return f"[引用回复(时间：{reply_time}，发言人：{reply_user_id})]"
@@ -2404,29 +2587,32 @@ class OneBotMessageParser:
     ) -> str:
         """只展开当前引用一层，引用内的 reply 不再递归请求。"""
         try:
-            reply_msg = await self.bot.get_msg(message_id=seg_data.get("id"))
-            reply_time = datetime.datetime.fromtimestamp(
-                reply_msg.get("time", 0)
-            ).strftime("%m-%d %H:%M:%S")
+            reply_msg = await self._get_msg(seg_data.get("id"))
+            reply_time = _format_timestamp(reply_msg.get("time", 0), "%m-%d %H:%M:%S")
             reply_sender = reply_msg.get("sender", {})
             display_sender = _format_display_name(
                 reply_sender.get("nickname", "未知"),
                 reply_sender.get("card") or ""
             )
 
-            quoted_parts = []
-            for quoted_segment in reply_msg.get("message", []):
-                quoted_type, quoted_data = self._segment_type_and_data(quoted_segment)
-                if not quoted_type:
-                    continue
-                quoted_parts.append(
-                    await self._render_quoted_ai_segment(
-                        quoted_type, quoted_data, visual_attachments
+            raw_quoted = reply_msg.get("message", [])
+            if isinstance(raw_quoted, str):
+                quoted_content = re.sub(r"\[CQ:[^\]]+\]", "[媒体/表情]", raw_quoted).strip()
+            else:
+                quoted_parts = []
+                for quoted_segment in raw_quoted:
+                    quoted_type, quoted_data = self._segment_type_and_data(quoted_segment)
+                    if not quoted_type:
+                        continue
+                    quoted_parts.append(
+                        await self._render_quoted_ai_segment(
+                            quoted_type, quoted_data, visual_attachments
+                        )
                     )
-                )
+                quoted_content = "".join(quoted_parts)
             return (
                 f"\n[引用回复（时间：{reply_time}，发言人：{display_sender}，"
-                f"内容：{''.join(quoted_parts)}）]\n"
+                f"内容：{quoted_content}）]\n"
             )
         except Exception:
             return "[引用回复(获取信息失败)]"
@@ -2566,7 +2752,7 @@ async def resolve_visual_attachment(
             return unavailable
 
         raw_path = Path(file_path_str)
-        file_path = (Path(IMAGE_BASE_DIR) / raw_path.name) if IMAGE_BASE_DIR else raw_path
+        file_path = (Path(config.image_base_dir) / raw_path.name) if config.image_base_dir else raw_path
 
         file_size = 0
         for attempt in range(max_retries):
@@ -2614,7 +2800,7 @@ async def resolve_visual_attachment(
 
 # ========== QQ 发送与业务编排 ==========
 async def _send_loop(matcher, msg, label: str, last_error: list | None = None):
-    """循环重发直到成功，由外层 wait_for(SEND_RETRY_TIMEOUT) 收口。"""
+    """循环重发直到成功，由外层 wait_for(config.send_retry_timeout) 收口。"""
     attempt = 0
     while True:
         attempt += 1
@@ -2625,9 +2811,9 @@ async def _send_loop(matcher, msg, label: str, last_error: list | None = None):
                 last_error[:] = [e]
             logger.warning(
                 f"[AI Chat] {label}发送失败（第 {attempt} 次）: {type(e).__name__}: {e}，"
-                f"{SEND_RETRY_INTERVAL}s 后重试"
+                f"{config.send_retry_interval}s 后重试"
             )
-            await asyncio.sleep(SEND_RETRY_INTERVAL)
+            await asyncio.sleep(config.send_retry_interval)
 
 
 async def send_and_save(
@@ -2643,7 +2829,7 @@ async def send_and_save(
     try:
         send_result = await asyncio.wait_for(
             _send_loop(matcher, msg, "正式回复" if is_finish else "消息", last_error),
-            timeout=SEND_RETRY_TIMEOUT,
+            timeout=config.send_retry_timeout,
         )
     except asyncio.TimeoutError:
         if last_error:
@@ -2658,7 +2844,7 @@ async def send_and_save(
         try:
             send_result = await asyncio.wait_for(
                 _send_loop(matcher, fallback, "备用提示"),
-                timeout=SEND_RETRY_TIMEOUT,
+                timeout=config.send_retry_timeout,
             )
         except asyncio.TimeoutError:
             logger.warning("[AI Chat] 备用提示发送也超时，放弃发送")
@@ -2683,14 +2869,14 @@ async def send_and_save(
             try:
                 bot_member = await bot.get_group_member_info(
                     group_id=event.group_id,
-                    user_id=bot_user_id,
+                    user_id=_normalize_user_id(bot_user_id),
                     no_cache=False
                 )
                 bot_group_name = (bot_member.get("card") or "").strip() or bot_qq_name
             except Exception:
                 pass
 
-            await insert_message_to_db(
+            await chat_db.insert_message(
                 send_result["message_id"],
                 event.group_id,
                 bot_timestamp,
@@ -2712,10 +2898,10 @@ class ChatService:
     @staticmethod
     def select_model(plain_text: str) -> ModelSelection:
         selected_model_key = "default"
-        selected_mode = DEFAULT_MODE
+        selected_mode = config.default_mode
         prefix_to_remove = ""
 
-        for key in MODELS_CONFIG.keys():
+        for key in config.models_config.keys():
             if key == "default" or not key.isupper():
                 continue
             if plain_text.startswith(f"/{key}"):
@@ -2728,7 +2914,7 @@ class ChatService:
         return ModelSelection(
             mode=selected_mode,
             prefix_to_remove=prefix_to_remove,
-            config=MODELS_CONFIG.get(selected_model_key, MODELS_CONFIG["default"]),
+            config=config.models_config.get(selected_model_key, config.models_config["default"]),
         )
 
     @staticmethod
@@ -2765,47 +2951,66 @@ class ChatService:
         current_time = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         user_name = _format_display_name(qq_nickname, group_nickname)
 
-        # 按群加锁串行化会话快照更新，防止同群并发请求读同一水印导致历史重复或水印回退
+        # 按群加锁串行化会话快照更新，防止同群并发请求读同一水印导致历史重复、乱序越界或水印回退
         sess = _get_group_session(event.group_id)
         async with sess.lock:
             rows = None
             extended = False
+            out_of_order = False
             delta_rows: list = []
+            formatted_lines: list[str] = []
+
             if sess.can_extend():
-                delta_rows = await _load_rows_after(
-                    event.group_id, event.message_id, sess.watermark_id
-                )
-                if len(sess.base_rows) + len(delta_rows) <= SESSION_MAX_HISTORY:
-                    rows = sess.base_rows + delta_rows
+                trigger_id = await chat_db.get_message_row_id(event.group_id, event.message_id)
+                if trigger_id is not None and sess.watermark_id >= trigger_id:
+                    cut = sum(1 for r in sess.base_rows if r[4] < trigger_id)
+                    rows = sess.base_rows[:cut]
+                    if len(sess.formatted_lines) == len(sess.base_rows):
+                        formatted_lines = list(sess.formatted_lines[:cut])
+                    elif rows:
+                        user_display_map = await chat_db.load_user_display_map(event.group_id)
+                        formatted_lines = _format_history_lines(rows, user_display_map)
                     extended = True
-
-            if rows is None:
-                dynamic_limit = await get_dynamic_history_length(
-                    event.group_id, current_message=user_input
-                )
-                rows = await _load_history_rows(event.group_id, event.message_id, dynamic_limit)
-
-            # 延续会话时只格式化新增增量行，保持已固定的基础历史逐字节稳定以命中上游 KV 缓存
-            if extended and len(sess.formatted_lines) == len(sess.base_rows):
-                if delta_rows:
-                    user_display_map = await _load_user_display_map(event.group_id)
-                    formatted_lines = sess.formatted_lines + _format_history_lines(
-                        delta_rows, user_display_map
-                    )
+                    out_of_order = True
                 else:
-                    formatted_lines = list(sess.formatted_lines)
-            elif rows:
-                user_display_map = await _load_user_display_map(event.group_id)
-                formatted_lines = _format_history_lines(rows, user_display_map)
-            else:
-                formatted_lines = []
+                    delta_rows = await chat_db.load_rows_after(
+                        event.group_id, event.message_id, sess.watermark_id
+                    )
+                    if len(sess.base_rows) + len(delta_rows) <= SESSION_MAX_HISTORY:
+                        rows = sess.base_rows + delta_rows
+                        extended = True
 
-            sess.commit(rows, formatted_lines=formatted_lines)
+            if not out_of_order:
+                if rows is None:
+                    dynamic_limit = await get_dynamic_history_length(
+                        event.group_id, current_message=user_input
+                    )
+                    rows = await chat_db.load_history_rows(
+                        event.group_id, event.message_id, dynamic_limit
+                    )
+
+                # 延续会话时只格式化新增增量行，保持已固定的基础历史逐字节稳定以命中上游 KV 缓存
+                if extended and len(sess.formatted_lines) == len(sess.base_rows):
+                    if delta_rows:
+                        user_display_map = await chat_db.load_user_display_map(event.group_id)
+                        formatted_lines = sess.formatted_lines + _format_history_lines(
+                            delta_rows, user_display_map
+                        )
+                    else:
+                        formatted_lines = list(sess.formatted_lines)
+                elif rows:
+                    user_display_map = await chat_db.load_user_display_map(event.group_id)
+                    formatted_lines = _format_history_lines(rows, user_display_map)
+                else:
+                    formatted_lines = []
+
+                sess.commit(rows, formatted_lines=formatted_lines)
+
             history_text = "\n".join(formatted_lines)
 
         try:
             bot_member = await bot.get_group_member_info(
-                group_id=event.group_id, user_id=bot.self_id, no_cache=False
+                group_id=event.group_id, user_id=_normalize_user_id(bot.self_id), no_cache=False
             )
             bot_group_name = (bot_member.get("card") or "").strip() or _bot_nickname
         except Exception:
@@ -2868,7 +3073,7 @@ class ChatService:
                 request.api_url,
                 headers=request.headers,
                 json=request.payload,
-                timeout=AI_CHAT_TIMEOUT
+                timeout=aiohttp.ClientTimeout(total=config.ai_chat_timeout),
         ) as response:
             if response.status != 200:
                 raise ModelHTTPError(await response.text())
@@ -2963,11 +3168,12 @@ async def sync_history_on_startup(bot: Bot):
     except Exception:
         pass
 
-    for group_id in ALLOWED_GROUPS:
+    for group_id in config.allowed_groups:
         try:
             res = await bot.get_group_msg_history(group_id=group_id)
             messages = res.get("messages", []) if isinstance(res, dict) else res
 
+            parser = OneBotMessageParser(bot, group_id)
             batch_records = []
             for msg in messages:
                 try:
@@ -2977,9 +3183,9 @@ async def sync_history_on_startup(bot: Bot):
                     qq_nickname = sender.get("nickname", "未知用户")
                     group_nickname = (sender.get("card") or "").strip() or qq_nickname
                     user_id = str(sender.get("user_id", "未知ID"))
-                    content = await parse_message_content(bot, group_id, msg.get("message", ""))
+                    content = (await parser.parse(msg.get("message", ""))).text
 
-                    if msg_id and content:
+                    if msg_id is not None and str(msg_id) != "" and content:
                         if user_id == str(bot.self_id) and _is_quick_ack_content(content):
                             continue
                         batch_records.append((
@@ -2989,7 +3195,7 @@ async def sync_history_on_startup(bot: Bot):
                     logger.exception(f"[AI Chat] 解析单条历史消息失败: {inner_e}")
                     continue
 
-            success_count = await insert_messages_batch(group_id, batch_records)
+            success_count = await chat_db.insert_messages_batch(group_id, batch_records)
             logger.info(f"[AI Chat] 群 {group_id} 启动历史同步完成，成功处理 {success_count} 条记录。")
         except Exception as e:
             logger.exception(f"[AI Chat] 群 {group_id} 抓取历史记录接口请求失败: {e}")
@@ -3001,14 +3207,14 @@ record_handler = on_message(priority=1, block=False)
 
 @record_handler.handle()
 async def record_chat_history(bot: Bot, event: Event):
-    if not isinstance(event, GroupMessageEvent) or event.group_id not in ALLOWED_GROUPS:
+    if not isinstance(event, GroupMessageEvent) or not config.is_group_allowed(event.group_id):
         return
     if await is_message_to_bot(bot, event):
         return
 
     qq_nickname, group_nickname = _extract_event_nicknames(event)
     content = await parse_message_content(bot, event.group_id, event.original_message)
-    await insert_message_to_db(
+    await chat_db.insert_message(
         event.message_id, event.group_id, event.time, str(event.user_id),
         qq_nickname, group_nickname, content
     )
@@ -3020,13 +3226,14 @@ chat_handler = on_message(rule=is_message_to_bot, priority=50, block=True)
 
 @chat_handler.handle()
 async def handle_ai_chat(bot: Bot, event: GroupMessageEvent):
-    if event.group_id not in ALLOWED_GROUPS:
+    if not config.is_group_allowed(event.group_id):
         return
 
-    # 抢在回复前把触发消息存库
+    # 抢在回复前把触发消息存库（同实例解析器复用 get_msg 缓存，避免重复 RPC）
     qq_nickname, group_nickname = _extract_event_nicknames(event)
-    user_msg_content = await parse_message_content(bot, event.group_id, event.original_message)
-    await insert_message_to_db(
+    parser = OneBotMessageParser(bot, event.group_id)
+    user_msg_content = (await parser.parse(event.original_message)).text
+    await chat_db.insert_message(
         event.message_id, event.group_id, event.time, str(event.user_id),
         qq_nickname, group_nickname, user_msg_content
     )
@@ -3043,10 +3250,10 @@ async def handle_ai_chat(bot: Bot, event: GroupMessageEvent):
     model_config = selection.config
     model_information = selection.information
 
-    user_input, visual_attachments = await extract_ai_content(
-        bot, event.group_id, event.original_message,
-        prefix_to_remove=selection.prefix_to_remove
+    parsed_ai = await parser.parse(
+        event.original_message, for_ai=True, prefix_to_remove=selection.prefix_to_remove
     )
+    user_input, visual_attachments = parsed_ai.text, parsed_ai.visual_attachments
 
     if not user_input and not visual_attachments:
         hyw_msg = MessageSegment.at(event.user_id) + f"（{model_information}）何意味"
@@ -3058,7 +3265,7 @@ async def handle_ai_chat(bot: Bot, event: GroupMessageEvent):
         await send_and_save(bot, event, chat_handler, err_msg, is_finish=True)
         return
 
-    if ENABLE_QUICK_ACK:
+    if config.enable_quick_ack:
         ack_msg = _build_quick_ack_msg(event.user_id, model_information)
         await send_and_save(bot, event, chat_handler, ack_msg, is_finish=False)
 
@@ -3066,7 +3273,7 @@ async def handle_ai_chat(bot: Bot, event: GroupMessageEvent):
         completion = await chat_service.complete(
             bot, event, selection, user_input, visual_attachments, qq_nickname, group_nickname
         )
-        await insert_reply_stats(
+        await chat_db.insert_reply_stats(
             timestamp=int(datetime.datetime.now().timestamp()),
             bot_id=str(bot.self_id),
             group_id=event.group_id,

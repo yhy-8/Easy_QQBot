@@ -7,7 +7,7 @@ import asyncio
 import pytest
 
 import easy_ai as ea
-from conftest import FakeResponse, run
+from conftest import FakeResponse, patch_config, run
 
 
 @pytest.fixture
@@ -92,7 +92,7 @@ def test_openai_no_tool_calls(fake_session, mock_search):
 
 
 def test_openai_single_round_and_preserves_reasoning(monkeypatch, fake_session, mock_search):
-    monkeypatch.setattr(ea, "MAX_SEARCH_ROUNDS", 2)
+    patch_config(monkeypatch, max_search_rounds=2)
     initial = {"choices": [{"message": {
         "content": "思考中", "reasoning_content": "推理", "tool_calls": [_call()]}}]}
     session = fake_session([_openai_text("最终答案")])
@@ -108,12 +108,12 @@ def test_openai_single_round_and_preserves_reasoning(monkeypatch, fake_session, 
 
 
 def test_openai_multi_round_and_last_round_exhausted(monkeypatch, fake_session, mock_search):
-    monkeypatch.setattr(ea, "MAX_SEARCH_ROUNDS", 3)
+    patch_config(monkeypatch, max_search_rounds=3)
     session = fake_session([_openai_initial([_call("c2")]), _openai_text("done")])
     reply = _run_loop(ea.OpenAIProtocol, session, _openai_initial([_call("c1")]))
     assert reply.search.count == 4 and len(session.requests) == 2
 
-    monkeypatch.setattr(ea, "MAX_SEARCH_ROUNDS", 1)
+    patch_config(monkeypatch, max_search_rounds=1)
     session = fake_session([_openai_text("done")])
     _run_loop(ea.OpenAIProtocol, session, _openai_initial([_call()]))
     payload = session.requests[0]["json"]
@@ -135,7 +135,7 @@ def test_openai_multi_round_and_last_round_exhausted(monkeypatch, fake_session, 
 
 
 def test_openai_tool_errors_and_invalid_json(monkeypatch, fake_session, mock_search):
-    monkeypatch.setattr(ea, "MAX_SEARCH_ROUNDS", 1)
+    patch_config(monkeypatch, max_search_rounds=1)
     for bad_call, expected in [
         (_call(name="other"), "不支持的工具"),
         (_call(arguments="{not json"), "参数格式错误"),
@@ -160,7 +160,7 @@ def test_openai_tool_errors_and_invalid_json(monkeypatch, fake_session, mock_sea
     ],
 )
 def test_openai_malformed_tool_call_raises(monkeypatch, fake_session, mock_search, tool_call):
-    monkeypatch.setattr(ea, "MAX_SEARCH_ROUNDS", 1)
+    patch_config(monkeypatch, max_search_rounds=1)
     session = fake_session([_openai_text("done")])
     with pytest.raises(ValueError):
         _run_loop(ea.OpenAIProtocol, session, _openai_initial([tool_call]))
@@ -168,7 +168,7 @@ def test_openai_malformed_tool_call_raises(monkeypatch, fake_session, mock_searc
 
 
 def test_openai_mixed_batch_and_direct_bad_shapes(monkeypatch, fake_session, mock_search):
-    monkeypatch.setattr(ea, "MAX_SEARCH_ROUNDS", 1)
+    patch_config(monkeypatch, max_search_rounds=1)
     batch = [_call("ok"), {"type": "function", "function": {"name": "web_search", "arguments": "{}"}}]
     with pytest.raises(ValueError):
         _run_loop(ea.OpenAIProtocol, fake_session([_openai_text("done")]), _openai_initial(batch))
@@ -181,9 +181,9 @@ def test_openai_mixed_batch_and_direct_bad_shapes(monkeypatch, fake_session, moc
 
 
 def test_openai_followup_non_200_raises(monkeypatch, fake_session, mock_search):
-    monkeypatch.setattr(ea, "MAX_SEARCH_ROUNDS", 1)
+    patch_config(monkeypatch, max_search_rounds=1)
     session = fake_session([FakeResponse(500, text="upstream boom")])
-    with pytest.raises(Exception, match="upstream boom"):
+    with pytest.raises(ea.ModelHTTPError, match="upstream boom"):
         _run_loop(ea.OpenAIProtocol, session, _openai_initial([_call()]))
 
 
@@ -198,7 +198,7 @@ def test_anthropic_no_tool_use_and_single_round(monkeypatch, fake_session, mock_
     )
     assert reply.text == "直接回答" and reply.search.performed is False
 
-    monkeypatch.setattr(ea, "MAX_SEARCH_ROUNDS", 2)
+    patch_config(monkeypatch, max_search_rounds=2)
     blocks = [
         {"type": "thinking", "thinking": "t", "signature": "sig"},
         {"type": "tool_use", "id": "tu1", "name": "web_search", "input": {"query": "q"}},
@@ -218,7 +218,7 @@ def test_anthropic_no_tool_use_and_single_round(monkeypatch, fake_session, mock_
 
 
 def test_anthropic_errors_last_round_and_multi_round(monkeypatch, fake_session, mock_search):
-    monkeypatch.setattr(ea, "MAX_SEARCH_ROUNDS", 1)
+    patch_config(monkeypatch, max_search_rounds=1)
     for bad_block, expected in [
         ({"type": "tool_use", "id": "tu1", "name": "other", "input": {}}, "不支持的工具"),
         ({"type": "tool_use", "id": "tu1", "name": "web_search", "input": "bad"}, "参数格式错误"),
@@ -245,7 +245,7 @@ def test_anthropic_errors_last_round_and_multi_round(monkeypatch, fake_session, 
     assert fb["system"] == "SYS" + ea.SEARCH_EXHAUSTED_SUFFIX
 
     # 多轮累计
-    monkeypatch.setattr(ea, "MAX_SEARCH_ROUNDS", 3)
+    patch_config(monkeypatch, max_search_rounds=3)
     session = fake_session([
         _anthropic_initial([{"type": "tool_use", "id": "t2", "name": "web_search", "input": {"query": "q2"}}]),
         _anthropic_text("done"),
@@ -256,6 +256,12 @@ def test_anthropic_errors_last_round_and_multi_round(monkeypatch, fake_session, 
     messages = []
     assert run(ea.AnthropicProtocol.execute_content_tool_uses(messages, [{"type": "text", "text": "x"}])) == 0
     assert messages == []
+
+    # 缺少有效 id 的 tool_use 抛 ValueError
+    with pytest.raises(ValueError, match="缺少有效的 id"):
+        run(ea.AnthropicProtocol.execute_content_tool_uses(
+            [], [{"type": "tool_use", "name": "web_search", "input": {"query": "q"}}]
+        ))
 
 
 # ==========================================================================
@@ -269,7 +275,7 @@ def test_gemini_no_call_and_preserves_thought_signature_and_id(monkeypatch, fake
     )
     assert reply.text == "直接回答" and reply.search.performed is False
 
-    monkeypatch.setattr(ea, "MAX_SEARCH_ROUNDS", 2)
+    patch_config(monkeypatch, max_search_rounds=2)
     parts = [
         {"thought": True, "text": "hmm", "thoughtSignature": "SIG"},
         {"functionCall": {"name": "web_search", "args": {"query": "q"}, "id": "call_1"}},
@@ -288,7 +294,7 @@ def test_gemini_no_call_and_preserves_thought_signature_and_id(monkeypatch, fake
 
 
 def test_gemini_errors_missing_id_last_round_and_multi_round(monkeypatch, fake_session, mock_search):
-    monkeypatch.setattr(ea, "MAX_SEARCH_ROUNDS", 1)
+    patch_config(monkeypatch, max_search_rounds=1)
     for bad_part, expected in [
         ({"functionCall": {"name": "other", "args": {}}}, "不支持的工具"),
         ({"functionCall": {"name": "web_search", "args": "bad"}}, "参数格式错误"),
@@ -315,7 +321,7 @@ def test_gemini_errors_missing_id_last_round_and_multi_round(monkeypatch, fake_s
     assert fb["systemInstruction"]["parts"][0]["text"] == "SYS" + ea.SEARCH_EXHAUSTED_SUFFIX
 
     # 多轮累计
-    monkeypatch.setattr(ea, "MAX_SEARCH_ROUNDS", 3)
+    patch_config(monkeypatch, max_search_rounds=3)
     session = fake_session([
         _gemini_initial([{"functionCall": {"name": "web_search", "args": {"query": "q2"}, "id": "c2"}}]),
         _gemini_text("done"),
@@ -332,7 +338,7 @@ def test_gemini_errors_missing_id_last_round_and_multi_round(monkeypatch, fake_s
 # 多轮 Token 累计 & 同轮并发搜索
 # ==========================================================================
 def test_third_search_accumulates_token_usage_across_all_protocols(monkeypatch, fake_session, mock_search):
-    monkeypatch.setattr(ea, "MAX_SEARCH_ROUNDS", 2)
+    patch_config(monkeypatch, max_search_rounds=2)
 
     s1 = fake_session([_openai_text("ok", usage={
         "prompt_tokens": 500, "prompt_tokens_details": {"cached_tokens": 300}, "completion_tokens": 60,

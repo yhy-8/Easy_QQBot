@@ -8,7 +8,7 @@ import aiosqlite
 import pytest
 
 import easy_ai as ea
-from conftest import FakeBot, FakeEvent, MessageSegment, run
+from conftest import FakeBot, FakeEvent, MessageSegment, patch_config, run
 from nonebot.adapters.onebot.v11 import Event
 
 GROUP = 10001
@@ -16,7 +16,7 @@ OTHER_GROUP = 20002
 
 
 async def _chat_rows(group=GROUP):
-    async with aiosqlite.connect(ea.DB_PATH) as db:
+    async with aiosqlite.connect(ea.config.db_path) as db:
         async with db.execute(f'SELECT content FROM "group_{group}"') as cursor:
             return await cursor.fetchall()
 
@@ -102,7 +102,7 @@ def test_quick_ack_then_reply_and_save(temp_db, monkeypatch):
     assert any("正式答案" in r[0] for r in rows)       # 机器人正式回复
 
     async def _stats_rows():
-        async with aiosqlite.connect(ea.DB_PATH) as db:
+        async with aiosqlite.connect(ea.config.db_path) as db:
             async with db.execute(
                 'SELECT bot_id, group_id, user_id, trigger_message_id, '
                 'history_count, image_count, search_count, is_cache_extended, '
@@ -116,7 +116,7 @@ def test_quick_ack_then_reply_and_save(temp_db, monkeypatch):
 
 
 def test_quick_ack_disabled(monkeypatch, temp_db):
-    monkeypatch.setattr(ea, "ENABLE_QUICK_ACK", False)
+    patch_config(monkeypatch, enable_quick_ack=False)
     _patch_complete(monkeypatch, result=_chat_completion())
     event = FakeEvent(group_id=GROUP, message=_at_bot_message())
     with pytest.raises(ea.FinishedException):
@@ -131,7 +131,7 @@ def test_prefix_is_stripped_before_complete(temp_db, monkeypatch):
     with pytest.raises(ea.FinishedException):
         run(ea.handle_ai_chat(FakeBot(), event))
     assert recorder["user_input"] == "解释一下"
-    assert recorder["selection"].config is ea.MODELS_CONFIG["A"]
+    assert recorder["selection"].config is ea.config.models_config["A"]
     assert recorder["selection"].mode == "serious"
 
 
@@ -154,6 +154,8 @@ def test_prefix_stripping_does_not_corrupt_quoted_content(temp_db, monkeypatch):
     assert "https://example.com/article" in recorder["user_input"]
     assert recorder["user_input"].endswith("这链接讲啥")
     assert "\n/a" not in recorder["user_input"]
+    # 存库解析与 AI 解析复用同一解析器缓存，get_msg 仅调用一次
+    assert sum(1 for name, _ in bot.calls if name == "get_msg") == 1
 
 
 def test_search_prefix_in_reply(temp_db, monkeypatch):
@@ -165,9 +167,12 @@ def test_search_prefix_in_reply(temp_db, monkeypatch):
 
 
 def test_formal_reply_send_failure_uses_build_fallback(temp_db, monkeypatch):
-    monkeypatch.setattr(ea, "ENABLE_QUICK_ACK", False)
-    monkeypatch.setattr(ea, "SEND_RETRY_TIMEOUT", 0.05)
-    monkeypatch.setattr(ea, "SEND_RETRY_INTERVAL", 0.01)
+    patch_config(
+        monkeypatch,
+        enable_quick_ack=False,
+        send_retry_timeout=0.05,
+        send_retry_interval=0.01,
+    )
     _patch_complete(monkeypatch, result=_chat_completion("敏感正文"))
 
     orig_send = ea.chat_handler.send
@@ -262,7 +267,7 @@ def _history_message(message_id, text, user_id=1, nickname="nick", card="", time
 def test_sync_sets_nickname_and_inserts(temp_db):
     bot = FakeBot(nickname="真实昵称")
     bot.group_history[GROUP] = {"messages": [
-        _history_message("h1", "第一条"),
+        _history_message(0, "零号消息"),
         _history_message("h2", "第二条"),
     ]}
     run(ea.sync_history_on_startup(bot))
@@ -282,8 +287,8 @@ def test_sync_skips_empty_content(temp_db):
 
 
 def test_sync_single_group_failure_does_not_block_others(temp_db, monkeypatch):
-    monkeypatch.setattr(ea, "ALLOWED_GROUPS", [GROUP, OTHER_GROUP])
-    run(ea.init_db())
+    patch_config(monkeypatch, allowed_groups=(GROUP, OTHER_GROUP))
+    run(ea.chat_db.init())
     bot = FakeBot()
     bot.group_history[GROUP] = RuntimeError("api down")
     bot.group_history[OTHER_GROUP] = {"messages": [_history_message("h1", "其他群")]}

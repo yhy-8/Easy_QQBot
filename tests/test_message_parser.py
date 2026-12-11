@@ -323,3 +323,22 @@ def test_prefix_to_remove_does_not_strip_when_first_text_differs():
     ]
     text, _ = run(ea.extract_ai_content(bot, GROUP, message, prefix_to_remove="/a"))
     assert text == "先说别的 /a 后面"
+
+
+def test_reply_ai_handles_invalid_timestamp_and_cq_string_and_caches_member():
+    bot = FakeBot()
+    bot.member_info[(GROUP, 42)] = {"nickname": "张三", "card": "老张"}
+    bot.msg_by_id["m_str"] = _reply_msg(
+        time="bad-ts",
+        message="原文[CQ:image,file=a.jpg]结尾",
+    )
+    parser = ea.OneBotMessageParser(bot, GROUP)
+    parsed = run(parser.parse([
+        {"type": "reply", "data": {"id": "m_str"}},
+        {"type": "at", "data": {"qq": "42"}},
+        {"type": "at", "data": {"qq": "42"}},
+    ], for_ai=True))
+    assert "时间：bad-ts" in parsed.text
+    assert "内容：原文[媒体/表情]结尾" in parsed.text
+    assert parsed.text.count("[@老张（QQ昵称：张三）]") == 2
+    assert sum(1 for name, _ in bot.calls if name == "get_group_member_info") == 1

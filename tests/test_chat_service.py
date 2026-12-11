@@ -6,7 +6,7 @@ import aiosqlite
 import pytest
 
 import easy_ai as ea
-from conftest import FakeBot, FakeEvent, FakeResponse, run
+from conftest import FakeBot, FakeEvent, FakeResponse, patch_config, run
 
 GROUP = 10001
 PNG_BYTES = b"\x89PNG\r\n\x1a\n" + b"payload"
@@ -23,15 +23,14 @@ def _base_config(**overrides):
 
 @pytest.fixture(autouse=True)
 def _no_ai_decision(monkeypatch):
-    monkeypatch.setattr(ea, "ENABLE_AI_HISTORY_DECISION", False)
+    patch_config(monkeypatch, enable_ai_history_decision=False)
 
 
 def _install_models(monkeypatch, *configs):
     models = {"default": configs[0]}
     for i, cfg in enumerate(configs[1:], start=1):
         models[f"model{i}"] = cfg
-    monkeypatch.setattr(ea, "MODELS_CONFIG", models)
-    monkeypatch.setattr(ea, "DYNAMIC_HISTORY_MODEL", "default")
+    patch_config(monkeypatch, models_config=models, dynamic_history_model="default")
 
 
 def _selection(monkeypatch, config):
@@ -40,12 +39,12 @@ def _selection(monkeypatch, config):
 
 
 def _seed_history(temp_db):
-    run(ea.insert_message_to_db("h1", GROUP, 100, "u1", "qq", "grp", "历史一"))
-    run(ea.insert_message_to_db("h2", GROUP, 200, "u1", "qq", "grp", "历史二"))
+    run(ea.chat_db.insert_message("h1", GROUP, 100, "u1", "qq", "grp", "历史一"))
+    run(ea.chat_db.insert_message("h2", GROUP, 200, "u1", "qq", "grp", "历史二"))
 
 
 async def _rows():
-    async with aiosqlite.connect(ea.DB_PATH) as db:
+    async with aiosqlite.connect(ea.config.db_path) as db:
         async with db.execute(f'SELECT content FROM "group_{GROUP}"') as cursor:
             return await cursor.fetchall()
 
@@ -76,7 +75,7 @@ def test_resolve_visuals_preserves_order(monkeypatch, tmp_path):
         path = tmp_path / f"{i}.png"
         path.write_bytes(PNG_BYTES)
         files.append(ea.VisualAttachment(f"[{i}]", local_path=str(path)))
-    monkeypatch.setattr(ea, "IMAGE_BASE_DIR", "")
+    patch_config(monkeypatch, image_base_dir="")
     resolved = run(ea.ChatService.resolve_visuals(FakeBot(), files))
     assert [v.placeholder for v in resolved] == ["[0]", "[1]", "[2]"]
     assert all(v.sendable for v in resolved)
@@ -123,7 +122,7 @@ def test_complete_with_vision_image(temp_db, fake_session, monkeypatch, tmp_path
     selection = _selection(monkeypatch, _base_config(vision=True))
     png = tmp_path / "a.png"
     png.write_bytes(PNG_BYTES)
-    monkeypatch.setattr(ea, "IMAGE_BASE_DIR", "")
+    patch_config(monkeypatch, image_base_dir="")
     attachment = ea.VisualAttachment("[图片]", local_path=str(png))
     session = fake_session([FakeResponse(200, {"choices": [{"message": {"content": "看图"}}]})])
 
@@ -234,10 +233,13 @@ def test_complete_gemini_native_search(temp_db, fake_session, monkeypatch):
 
 
 def _enable_third(monkeypatch, provider="bocha"):
-    monkeypatch.setattr(ea, "ENABLE_THIRD_SEARCH", True)
-    monkeypatch.setattr(ea, "THIRD_SEARCH_PROVIDER", provider)
-    monkeypatch.setattr(ea, "THIRD_SEARCH_CONFIGS", {provider: {"api_key": "k"}})
-    monkeypatch.setattr(ea, "MAX_SEARCH_ROUNDS", 2)
+    patch_config(
+        monkeypatch,
+        enable_third_search=True,
+        third_search_provider=provider,
+        third_search_configs={provider: {"api_key": "k"}},
+        max_search_rounds=2,
+    )
 
 
 def test_complete_third_search_flow(temp_db, fake_session, monkeypatch):

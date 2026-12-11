@@ -150,63 +150,60 @@ COMMAND_START=["/", ""]
 
 `pip install "nonebot2[fastapi]" aiohttp aiosqlite`
 
-在**easy_ai.py**内完成以下配置，然后将文件放入 nonebot 的 **plugins** 文件夹，执行 `nb run` 即可。
+将 **easy_ai.py** 放入 nonebot 的 **plugins** 文件夹，复制仓库中的 **config.toml.example** 为 **config.toml** 并放在与 `easy_ai.py` 相同的目录下，完成配置后执行 `nb run` 即可。
 
-#### 全部配置项
+`easy_ai.py` 不包含内置业务配置，启动时仅读取同目录下的 `config.toml`。若文件不存在、语法有误、缺少任意配置项或存在非法配置值，会在启动阶段输出错误日志并终止启动（模型 `api_key` 为空不阻断启动，实际调用时由上游报错返回群内）。
 
-```python
+#### 全部配置项（`config.toml`）
+
+```toml
 # ===== 基础配置 =====
-ALLOWED_GROUPS = [12345678]        # 白名单群号列表
-DB_PATH = "/qqbot/chat_history.db" # SQLite 数据库文件路径
-ENABLE_QUICK_ACK = True            # 收到提问后立刻回复"Waiting……" (True/False)
+ALLOWED_GROUPS = [12345678]         # 白名单群号列表（非空整数列表）
+DB_PATH = "/qqbot/chat_history.db"  # SQLite 数据库文件路径
+ENABLE_QUICK_ACK = true             # 收到提问后立刻回复 "Waiting……"
 
-ENABLE_AI_HISTORY_DECISION = True  # AI 动态决定历史记录条数 (True/False)
-DYNAMIC_HISTORY_MODEL = "default"  # 决定上下文条数所用的模型 (对应 MODELS_CONFIG 键名)
-DYNAMIC_HISTORY_TIMEOUT = 30       # 前置AI超时时间（秒）
-AI_CHAT_TIMEOUT = 120              # 正式聊天中每次模型请求的超时时间（秒）
-SEND_RETRY_TIMEOUT = 10            # 单条消息发送总超时（秒）：期间重试，超时判定失败
-SEND_RETRY_INTERVAL = 2            # 发送失败后的重试间隔（秒）：须小于 SEND_RETRY_TIMEOUT
-CONTEXT_CACHE_WINDOW = 3600        # 会话延续窗口（秒）：该时长内存在 bot 对话则延续会话并增量追加（默认 3600，即 1 小时）
+ENABLE_AI_HISTORY_DECISION = true   # AI 动态决定历史记录条数
+DYNAMIC_HISTORY_MODEL = "default"   # 决定上下文条数所用的模型（对应 MODELS_CONFIG 键名）
+DYNAMIC_HISTORY_TIMEOUT = 30        # 前置 AI 超时时间（秒）
+AI_CHAT_TIMEOUT = 120               # 正式聊天中每次模型请求的超时时间（秒）
+SEND_RETRY_TIMEOUT = 10             # 单条消息发送总超时（秒）：期间重试，超时判定失败
+SEND_RETRY_INTERVAL = 2             # 发送失败后的重试间隔（秒）：须小于 SEND_RETRY_TIMEOUT
+CONTEXT_CACHE_WINDOW = 3600         # 会话延续窗口（秒）：该时长内存在 bot 对话则延续会话并增量追加
 
-IMAGE_BASE_DIR = ""                # 图片缓存目录。同机部署留空；跨Docker填挂载路径
-DEFAULT_MODE = "casual"            # 无前缀默认模式："serious"(严肃) 或 "casual"(随性)
+IMAGE_BASE_DIR = ""                 # 图片缓存目录。同机部署留空；跨 Docker 填挂载路径
+DEFAULT_MODE = "casual"             # 无前缀默认模式："serious"（严肃）或 "casual"（随性）
 
 # ===== 第三方搜索配置 =====
-ENABLE_THIRD_SEARCH = False          # 第三方搜索总开关，仅当模型无原生搜索时生效
-THIRD_SEARCH_PROVIDER = "bocha"      # 当前启用的第三方搜索服务："bocha" 或 "deepseek"
-THIRD_SEARCH_TIMEOUT = 30            # 第三方搜索请求超时时间（秒）
-MAX_SEARCH_ROUNDS = 3                # 最大搜索轮数；小于等于0时不提供第三方搜索工具
-THIRD_SEARCH_CONFIGS = {
-    "bocha": {                       # 博查 AI (https://open.bocha.cn)
-        "api_key": "",
-        "api_url": "https://api.bocha.cn/v1/web-search",
-        "default_count": 25,
-        "default_summary": True,
-    },
-    "deepseek": {                    # DeepSeek 官方 Search API
-        "api_key": "",
-        "api_url": "https://api.deepseek.com/v1/tools/search",
-        "default_count": 10,
-        "default_need_content": False,
-        "localization": "",
-    },
-}
+ENABLE_THIRD_SEARCH = false         # 第三方搜索总开关，仅当模型无原生搜索时生效
+THIRD_SEARCH_PROVIDER = "bocha"     # 当前启用的第三方搜索服务："bocha" 或 "deepseek"
+THIRD_SEARCH_TIMEOUT = 30           # 第三方搜索请求超时时间（秒）
+MAX_SEARCH_ROUNDS = 3               # 最大搜索轮数；开启第三方搜索时须大于 0
+
+[THIRD_SEARCH_CONFIGS.bocha]        # 博查 AI (https://open.bocha.cn)
+api_key = ""
+api_url = "https://api.bocha.cn/v1/web-search"
+default_count = 25
+default_summary = true
+
+[THIRD_SEARCH_CONFIGS.deepseek]     # DeepSeek 官方 Search API
+api_key = ""
+api_url = "https://api.deepseek.com/v1/tools/search"
+default_count = 10
+default_need_content = false
+localization = ""
 
 # ===== 模型配置 =====
-MODELS_CONFIG = {
-    "default": {                     # 无前缀时的默认模型
-        "api_key": "",               # API 密钥
-        "api_url": "...",            # API 端点地址
-        "name": "ds-v4-flash",       # 显示名称（回复中展示）
-        "api_type": "openai",        # API 格式："openai" / "anthropic" / "gemini"
-        "model_id": "deepseek-v4-flash",  # 实际传入 API 的 model 参数
-        "vision": False,             # 是否支持图片识别
-        "search": False,             # 是否自带联网搜索
-    },
-    "A": { ... },                    # /A 大写 = 严肃模式；/a 小写 = 随性模式
-    "B": { ... },                    # 同上。B/C 通常配置支持 vision+search 的模型
-    "C": { ... },
-}
+[MODELS_CONFIG.default]             # 无前缀时的默认模型（必须存在）
+api_key = ""                        # API 密钥
+api_url = "https://api.deepseek.com/anthropic"  # API 端点地址
+name = "ds-v4.1-flash"              # 显示名称（回复中展示）
+api_type = "anthropic"              # API 格式："openai" / "anthropic" / "gemini"
+model_id = "deepseek-flash"         # 实际传入 API 的 model 参数
+vision = true                       # 是否支持图片识别
+search = true                       # 是否自带联网搜索
+
+# 可继续定义 [MODELS_CONFIG.A] / [MODELS_CONFIG.B] / [MODELS_CONFIG.C] 等
+# /A 大写 = 严肃模式；/a 小写 = 随性模式，完整示例见 config.toml.example
 ```
 
 | 配置项 | 说明 |

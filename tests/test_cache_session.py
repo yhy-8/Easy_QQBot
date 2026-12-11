@@ -39,14 +39,18 @@ def loaders(monkeypatch):
     async def fake_display(group_id):
         return dict(state["display"])
 
+    async def fake_row_id(group_id, message_id):
+        return None
+
     async def fake_dynamic(group_id, current_message=""):
         state["dynamic_calls"] += 1
         state["last_current_message"] = current_message
         return state["dynamic"]
 
-    monkeypatch.setattr(ea, "_load_history_rows", fake_history)
-    monkeypatch.setattr(ea, "_load_rows_after", fake_after)
-    monkeypatch.setattr(ea, "_load_user_display_map", fake_display)
+    monkeypatch.setattr(ea.chat_db, "load_history_rows", fake_history)
+    monkeypatch.setattr(ea.chat_db, "load_rows_after", fake_after)
+    monkeypatch.setattr(ea.chat_db, "load_user_display_map", fake_display)
+    monkeypatch.setattr(ea.chat_db, "get_message_row_id", fake_row_id)
     monkeypatch.setattr(ea, "get_dynamic_history_length", fake_dynamic)
     return state
 
@@ -179,8 +183,12 @@ def test_concurrent_build_prompts_serialized_without_duplicate_rows(monkeypatch)
     async def fake_display(group_id):
         return {}
 
-    monkeypatch.setattr(ea, "_load_rows_after", slow_after)
-    monkeypatch.setattr(ea, "_load_user_display_map", fake_display)
+    async def fake_row_id(group_id, message_id):
+        return {"m4": 4, "m5": 5}[message_id]
+
+    monkeypatch.setattr(ea.chat_db, "load_rows_after", slow_after)
+    monkeypatch.setattr(ea.chat_db, "load_user_display_map", fake_display)
+    monkeypatch.setattr(ea.chat_db, "get_message_row_id", fake_row_id)
 
     async def scenario():
         t1 = asyncio.create_task(ea.ChatService.build_prompts(
@@ -199,13 +207,53 @@ def test_concurrent_build_prompts_serialized_without_duplicate_rows(monkeypatch)
     assert ea._group_session[GROUP].watermark_id == 4
 
 
+def test_out_of_order_concurrent_request_slices_without_regressing_session(monkeypatch):
+    # 模拟较新消息 m5(id=5) 已先把快照推进到 [1, 2, 3, 4]，随后较早消息 m3(id=3) 才进入 build_prompts
+    sess = ea._get_group_session(GROUP)
+    stored = [_row(1, "h1"), _row(2, "h2"), _row(3, "m3"), _row(4, "h4")]
+    sess.commit(stored, formatted_lines=["l1", "l2", "l3", "l4"])
+
+    async def fake_row_id(group_id, message_id):
+        return 3
+
+    monkeypatch.setattr(ea.chat_db, "get_message_row_id", fake_row_id)
+    _, final, rows, extended = run(ea.ChatService.build_prompts(
+        FakeBot(), FakeEvent(group_id=GROUP, message_id="m3"),
+        _selection(), "q_old", "qq", "grp", []))
+    assert extended is True
+    assert [r[4] for r in rows] == [1, 2]  # 不包含 m3 自身及未来消息 h4
+    assert "l1\nl2" in final and "l3" not in final
+    # 会话快照与水印保持在 4，不回退
+    assert [r[4] for r in sess.base_rows] == [1, 2, 3, 4]
+    assert sess.watermark_id == 4
+
+    # 若 formatted_lines 长度与 base_rows 不一致（如手动 commit 未传 formatted_lines），回退重新格式化切片
+    sess.commit(stored)
+    async def fake_display(group_id):
+        return {}
+    monkeypatch.setattr(ea.chat_db, "load_user_display_map", fake_display)
+    _, final2, rows2, _ = run(ea.ChatService.build_prompts(
+        FakeBot(), FakeEvent(group_id=GROUP, message_id="m3"),
+        _selection(), "q_old", "qq", "grp", []))
+    assert [r[4] for r in rows2] == [1, 2]
+    assert "h1" in final2 and "m3" not in final2
+
+
+def test_commit_empty_resets_stale_watermark():
+    sess = ea._get_group_session(GROUP)
+    sess.commit([_row(50, "old")])
+    assert sess.watermark_id == 50
+    sess.commit([])
+    assert sess.watermark_id == 0
+
+
 # --------------------------------------------------------------------------
 # 窗口过期与上限重置
 # --------------------------------------------------------------------------
 def test_window_expiry_starts_new_conversation(loaders):
     loaders["history"] = [_row(1, "a")]
     _prompts(loaders, message_id="m1")
-    ea._group_session[GROUP].last_bot_ts -= (ea.CONTEXT_CACHE_WINDOW + 5)
+    ea._group_session[GROUP].last_bot_ts -= (ea.config.context_cache_window + 5)
 
     loaders["history"] = [_row(9, "fresh")]
     _, _, rows, extended = _prompts(loaders, message_id="m2")
@@ -221,7 +269,7 @@ def test_group_session_can_extend_requires_active_and_window():
     sess.active = True
     sess.last_bot_ts = int(__import__("time").time())
     assert sess.can_extend() is True
-    sess.last_bot_ts -= (ea.CONTEXT_CACHE_WINDOW + 1)
+    sess.last_bot_ts -= (ea.config.context_cache_window + 1)
     assert sess.can_extend() is False
 
 

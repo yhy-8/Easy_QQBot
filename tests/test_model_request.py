@@ -5,6 +5,7 @@ from __future__ import annotations
 import pytest
 
 import easy_ai as ea
+from conftest import patch_config
 
 
 def _selection(api_type="openai", search=False, vision=False, **overrides):
@@ -26,15 +27,18 @@ def _visual(mime="image/png", data="QUJD"):
 
 
 def _enable_third(monkeypatch, provider="bocha"):
-    monkeypatch.setattr(ea, "ENABLE_THIRD_SEARCH", True)
-    monkeypatch.setattr(ea, "THIRD_SEARCH_PROVIDER", provider)
-    monkeypatch.setattr(ea, "THIRD_SEARCH_CONFIGS", {
-        "bocha": {"api_key": "bocha-key", "api_url": "https://api.bocha.cn/v1/web-search",
-                  "default_count": 25, "default_summary": True},
-        "deepseek": {"api_key": "ds-key", "api_url": "https://api.deepseek.com/v1/tools/search",
-                     "default_count": 10, "default_need_content": False, "localization": ""},
-    })
-    monkeypatch.setattr(ea, "MAX_SEARCH_ROUNDS", 3)
+    patch_config(
+        monkeypatch,
+        enable_third_search=True,
+        third_search_provider=provider,
+        third_search_configs={
+            "bocha": {"api_key": "bocha-key", "api_url": "https://api.bocha.cn/v1/web-search",
+                      "default_count": 25, "default_summary": True},
+            "deepseek": {"api_key": "ds-key", "api_url": "https://api.deepseek.com/v1/tools/search",
+                         "default_count": 10, "default_need_content": False, "localization": ""},
+        },
+        max_search_rounds=3,
+    )
 
 
 # --------------------------------------------------------------------------
@@ -125,9 +129,12 @@ def test_openai_native_takes_priority_over_third(monkeypatch):
 
 
 def test_openai_no_key_disables_third_search(monkeypatch):
-    monkeypatch.setattr(ea, "ENABLE_THIRD_SEARCH", True)
-    monkeypatch.setattr(ea, "THIRD_SEARCH_PROVIDER", "bocha")
-    monkeypatch.setattr(ea, "THIRD_SEARCH_CONFIGS", {"bocha": {"api_key": ""}})
+    patch_config(
+        monkeypatch,
+        enable_third_search=True,
+        third_search_provider="bocha",
+        third_search_configs={"bocha": {"api_key": ""}},
+    )
     request = ea.ChatService.build_model_request(
         _selection(search=False), "SYS", "USER", [])
     assert request.use_third_search is False

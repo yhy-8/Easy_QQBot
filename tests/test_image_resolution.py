@@ -7,7 +7,7 @@ import base64
 import pytest
 
 import easy_ai as ea
-from conftest import FakeBot, run
+from conftest import FakeBot, patch_config, run
 
 
 # --------------------------------------------------------------------------
@@ -73,7 +73,7 @@ def _write(tmp_path, name, data=PNG_BYTES):
 
 
 def test_resolve_uses_local_path_and_returns_base64(monkeypatch, tmp_path):
-    monkeypatch.setattr(ea, "IMAGE_BASE_DIR", "")
+    patch_config(monkeypatch, image_base_dir="")
     png = _write(tmp_path, "a.png")
     attachment = ea.VisualAttachment("[图片]", file_id="", local_path=str(png))
     resolved = run(ea.resolve_visual_attachment(FakeBot(), attachment, max_retries=1, wait_time=0))
@@ -84,7 +84,7 @@ def test_resolve_uses_local_path_and_returns_base64(monkeypatch, tmp_path):
 
 
 def test_resolve_prefers_get_image_result(monkeypatch, tmp_path):
-    monkeypatch.setattr(ea, "IMAGE_BASE_DIR", "")
+    patch_config(monkeypatch, image_base_dir="")
     png = _write(tmp_path, "a.png")
     bot = FakeBot()
     bot.image_info["fid"] = {"file": str(png)}
@@ -94,7 +94,7 @@ def test_resolve_prefers_get_image_result(monkeypatch, tmp_path):
 
 
 def test_resolve_falls_back_to_segment_path_when_get_image_fails(monkeypatch, tmp_path):
-    monkeypatch.setattr(ea, "IMAGE_BASE_DIR", "")
+    patch_config(monkeypatch, image_base_dir="")
     png = _write(tmp_path, "a.png")
     bot = FakeBot()
     bot.image_info["fid"] = RuntimeError("napcat boom")
@@ -104,7 +104,7 @@ def test_resolve_falls_back_to_segment_path_when_get_image_fails(monkeypatch, tm
 
 
 def test_resolve_without_any_path_is_unavailable(monkeypatch):
-    monkeypatch.setattr(ea, "IMAGE_BASE_DIR", "")
+    patch_config(monkeypatch, image_base_dir="")
     attachment = ea.VisualAttachment("[图片]", file_id="", local_path="")
     resolved = run(ea.resolve_visual_attachment(FakeBot(), attachment, max_retries=1, wait_time=0))
     assert not resolved.sendable
@@ -116,14 +116,14 @@ def test_resolve_uses_image_base_dir_basename(monkeypatch, tmp_path):
     mapping_dir.mkdir()
     png = mapping_dir / "real.png"
     png.write_bytes(PNG_BYTES)
-    monkeypatch.setattr(ea, "IMAGE_BASE_DIR", str(mapping_dir))
+    patch_config(monkeypatch, image_base_dir=str(mapping_dir))
     attachment = ea.VisualAttachment("[图片]", file_id="", local_path="/napcat/other/real.png")
     resolved = run(ea.resolve_visual_attachment(FakeBot(), attachment, max_retries=1, wait_time=0))
     assert resolved.sendable
 
 
 def test_resolve_missing_file_times_out(monkeypatch, tmp_path):
-    monkeypatch.setattr(ea, "IMAGE_BASE_DIR", "")
+    patch_config(monkeypatch, image_base_dir="")
     sleeps = []
 
     async def fake_sleep(delay):
@@ -139,7 +139,7 @@ def test_resolve_missing_file_times_out(monkeypatch, tmp_path):
 
 
 def test_resolve_oversized_file_is_rejected(monkeypatch, tmp_path):
-    monkeypatch.setattr(ea, "IMAGE_BASE_DIR", "")
+    patch_config(monkeypatch, image_base_dir="")
     monkeypatch.setattr(ea, "MAX_VISUAL_FILE_BYTES", 8)
     png = _write(tmp_path, "big.png")
     attachment = ea.VisualAttachment("[图片]", file_id="", local_path=str(png))
@@ -149,7 +149,7 @@ def test_resolve_oversized_file_is_rejected(monkeypatch, tmp_path):
 
 
 def test_resolve_unsupported_format(monkeypatch, tmp_path):
-    monkeypatch.setattr(ea, "IMAGE_BASE_DIR", "")
+    patch_config(monkeypatch, image_base_dir="")
     gif = _write(tmp_path, "a.gif", b"GIF89a-data")
     attachment = ea.VisualAttachment("[动画表情]", file_id="", local_path=str(gif))
     resolved = run(ea.resolve_visual_attachment(FakeBot(), attachment, max_retries=1, wait_time=0))
@@ -158,7 +158,7 @@ def test_resolve_unsupported_format(monkeypatch, tmp_path):
 
 
 def test_resolve_unknown_format(monkeypatch, tmp_path):
-    monkeypatch.setattr(ea, "IMAGE_BASE_DIR", "")
+    patch_config(monkeypatch, image_base_dir="")
     weird = _write(tmp_path, "a.bin", b"not-an-image")
     attachment = ea.VisualAttachment("[图片]", file_id="", local_path=str(weird))
     resolved = run(ea.resolve_visual_attachment(FakeBot(), attachment, max_retries=1, wait_time=0))
@@ -167,7 +167,7 @@ def test_resolve_unknown_format(monkeypatch, tmp_path):
 
 
 def test_resolve_empty_file_is_not_ready(monkeypatch, tmp_path):
-    monkeypatch.setattr(ea, "IMAGE_BASE_DIR", "")
+    patch_config(monkeypatch, image_base_dir="")
     empty = _write(tmp_path, "empty.png", b"")
     attachment = ea.VisualAttachment("[图片]", file_id="", local_path=str(empty))
     resolved = run(ea.resolve_visual_attachment(FakeBot(), attachment, max_retries=1, wait_time=0))
@@ -176,7 +176,7 @@ def test_resolve_empty_file_is_not_ready(monkeypatch, tmp_path):
 
 
 def test_resolve_read_error_is_caught(monkeypatch, tmp_path):
-    monkeypatch.setattr(ea, "IMAGE_BASE_DIR", "")
+    patch_config(monkeypatch, image_base_dir="")
     target = tmp_path / "dir.png"
     target.mkdir()  # 是目录而非文件
     attachment = ea.VisualAttachment("[图片]", file_id="", local_path=str(target))
@@ -185,7 +185,7 @@ def test_resolve_read_error_is_caught(monkeypatch, tmp_path):
 
 
 def test_resolve_format_detection_exception_is_caught(monkeypatch, tmp_path, logger):
-    monkeypatch.setattr(ea, "IMAGE_BASE_DIR", "")
+    patch_config(monkeypatch, image_base_dir="")
     png = _write(tmp_path, "a.png")
 
     def boom(header):

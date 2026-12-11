@@ -7,7 +7,7 @@ import asyncio
 import pytest
 
 import easy_ai as ea
-from conftest import FakeResponse, run
+from conftest import FakeResponse, patch_config, run
 
 
 BOCHA_CFG = {
@@ -255,10 +255,13 @@ def test_deepseek_tool_call_validation_and_dispatch(fake_session, monkeypatch):
     assert count == 0 and "ori_question" in text
 
     # 通过统一分发入口命中 DeepSeekSearchProvider 并验证完整参数透传
-    monkeypatch.setattr(ea, "ENABLE_THIRD_SEARCH", True)
-    monkeypatch.setattr(ea, "THIRD_SEARCH_PROVIDER", "deepseek")
-    monkeypatch.setattr(ea, "THIRD_SEARCH_CONFIGS", {"deepseek": DEEPSEEK_CFG})
-    monkeypatch.setattr(ea, "MAX_SEARCH_ROUNDS", 3)
+    patch_config(
+        monkeypatch,
+        enable_third_search=True,
+        third_search_provider="deepseek",
+        third_search_configs={"deepseek": DEEPSEEK_CFG},
+        max_search_rounds=3,
+    )
     session = fake_session([FakeResponse(200, {"results": [{"title": "命中", "url": "https://x", "snippet": "s"}]})])
     text, count = run(ea._dispatch_web_search({
         "query": " 测试 ", "count": 4, "ori_question": " 原始问题 ", "need_content": True,
@@ -269,17 +272,20 @@ def test_deepseek_tool_call_validation_and_dispatch(fake_session, monkeypatch):
     }
 
     # 未启用或纯空格 api_key 时分发返回提示且不发请求
-    monkeypatch.setattr(ea, "THIRD_SEARCH_CONFIGS", {"deepseek": {"api_key": "   "}})
+    patch_config(monkeypatch, third_search_configs={"deepseek": {"api_key": "   "}})
     assert run(ea._dispatch_web_search({"query": "测试"}))[0] == "当前未配置可用的第三方搜索服务"
-    monkeypatch.setattr(ea, "ENABLE_THIRD_SEARCH", False)
+    patch_config(monkeypatch, enable_third_search=False)
     text, count = run(ea._dispatch_web_search({"query": "测试"}))
     assert count == 0 and "未配置" in text
 
 
 def test_build_search_tool_spec_adapts_provider_and_protocol(monkeypatch):
-    monkeypatch.setattr(ea, "ENABLE_THIRD_SEARCH", False)
-    monkeypatch.setattr(ea, "THIRD_SEARCH_PROVIDER", "deepseek")
-    monkeypatch.setattr(ea, "THIRD_SEARCH_CONFIGS", {"deepseek": DEEPSEEK_CFG})
+    patch_config(
+        monkeypatch,
+        enable_third_search=False,
+        third_search_provider="deepseek",
+        third_search_configs={"deepseek": DEEPSEEK_CFG},
+    )
     openai_spec = ea._build_search_tool_spec("openai")
     anth_spec = ea._build_search_tool_spec("anthropic")
     gem_spec = ea._build_search_tool_spec("gemini")
@@ -288,5 +294,5 @@ def test_build_search_tool_spec_adapts_provider_and_protocol(monkeypatch):
     assert "need_content" in gem_spec["functionDeclarations"][0]["parameters"]["properties"]
 
     # 配置异常为非 dict 时也能安全生成默认工具声明
-    monkeypatch.setattr(ea, "THIRD_SEARCH_CONFIGS", {"deepseek": "corrupted"})
+    patch_config(monkeypatch, third_search_configs={"deepseek": "corrupted"})
     assert ea._build_search_tool_spec("openai")["function"]["name"] == "web_search"

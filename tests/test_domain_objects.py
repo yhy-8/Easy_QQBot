@@ -5,6 +5,7 @@ from __future__ import annotations
 import pytest
 
 import easy_ai as ea
+from conftest import patch_config
 
 
 # --------------------------------------------------------------------------
@@ -103,10 +104,13 @@ def test_information_label():
     ],
 )
 def test_use_third_search_conditions(monkeypatch, search, enabled, provider, key, rounds, expected):
-    monkeypatch.setattr(ea, "ENABLE_THIRD_SEARCH", enabled)
-    monkeypatch.setattr(ea, "THIRD_SEARCH_PROVIDER", provider)
-    monkeypatch.setattr(ea, "THIRD_SEARCH_CONFIGS", {provider: {"api_key": key}})
-    monkeypatch.setattr(ea, "MAX_SEARCH_ROUNDS", rounds)
+    patch_config(
+        monkeypatch,
+        enable_third_search=enabled,
+        third_search_provider=provider,
+        third_search_configs={provider: {"api_key": key}},
+        max_search_rounds=rounds,
+    )
     assert _selection(search=search).use_third_search is expected
 
 

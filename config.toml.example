@@ -1,0 +1,83 @@
+# easy_ai 配置文件示例
+# 使用方式：复制本文件为 config.toml，放在与 easy_ai.py 相同的目录下（NoneBot 的 plugins 文件夹）。
+# 启动时必须存在 config.toml 且包含全部配置项，缺少文件或配置项非法时将终止启动。
+
+# ===== 基础配置 =====
+ALLOWED_GROUPS = [12345678]         # 白名单群号列表
+DB_PATH = "/qqbot/chat_history.db"  # SQLite 数据库文件路径
+ENABLE_QUICK_ACK = true             # 是否开启收到提问后立刻回复“Waiting……”的提示
+
+ENABLE_AI_HISTORY_DECISION = true   # 是否开启 AI 动态决定历史记录条数
+DYNAMIC_HISTORY_MODEL = "default"   # 决定上下文条数的模型标识（对应 MODELS_CONFIG 中的键名）
+
+DYNAMIC_HISTORY_TIMEOUT = 30        # 动态决定历史记录条数（前置 AI）的超时时间（秒）
+AI_CHAT_TIMEOUT = 120               # 正式聊天中每次模型请求的超时时间（秒）
+SEND_RETRY_TIMEOUT = 10             # 单条消息发送总超时（秒）：期间重试，超时判定发送失败
+SEND_RETRY_INTERVAL = 2             # 发送失败后的重试间隔（秒）：须小于 SEND_RETRY_TIMEOUT
+CONTEXT_CACHE_WINDOW = 3600         # 会话延续窗口（秒）：该时长内存在 bot 对话则延续会话并增量追加
+
+# 图片本地缓存目录配置
+# 1. 代码和 NapCat 在同一台电脑或同一容器内，保持留空 ""
+# 2. 跨容器部署导致路径不通时，填入挂载到当前容器的绝对路径（例如 "/napcat/xxx/images"）
+IMAGE_BASE_DIR = ""
+
+DEFAULT_MODE = "casual"             # 无前缀时默认模式："serious"（严肃）或 "casual"（随性）
+
+# ===== 第三方搜索配置 =====
+ENABLE_THIRD_SEARCH = false         # 第三方搜索总开关，仅当模型无原生搜索时生效
+THIRD_SEARCH_PROVIDER = "bocha"     # 当前启用的第三方搜索服务："bocha" 或 "deepseek"
+THIRD_SEARCH_TIMEOUT = 30           # 第三方搜索请求超时时间（秒）
+MAX_SEARCH_ROUNDS = 3               # 最大搜索轮数；开启第三方搜索时须大于 0
+
+[THIRD_SEARCH_CONFIGS.bocha]
+api_key = ""
+api_url = "https://api.bocha.cn/v1/web-search"
+default_count = 25
+default_summary = true
+
+[THIRD_SEARCH_CONFIGS.deepseek]
+api_key = ""
+api_url = "https://api.deepseek.com/v1/tools/search"
+default_count = 10
+default_need_content = false
+localization = ""
+
+# ===== 模型配置 =====
+# 至少需要配置 [MODELS_CONFIG.default]，且每个模型必须包含以下 7 个字段。
+# 前缀规则：大写（如 /A）为严肃模式，小写（如 /a）为随性模式。
+
+[MODELS_CONFIG.default]
+api_key = ""
+api_url = "https://api.deepseek.com/anthropic"
+name = "ds-v4.1-flash"
+api_type = "anthropic"              # 支持："openai" / "anthropic" / "gemini"
+model_id = "deepseek-flash"
+vision = true
+search = true
+
+[MODELS_CONFIG.A]
+api_key = ""
+api_url = "https://api.deepseek.com/anthropic"
+name = "ds-v4-pro"
+api_type = "anthropic"
+model_id = "deepseek-v4-pro"
+vision = false
+search = true
+
+[MODELS_CONFIG.B]
+api_key = ""
+api_url = "https://xxxxxx/v1beta/models"
+name = "gemini-3-flash"
+api_type = "gemini"
+model_id = "gemini-3-flash-preview"
+vision = true
+search = true
+
+[MODELS_CONFIG.C]
+api_key = ""
+api_url = "https://xxxxxx/v1beta/models"
+name = "gemini-3.1-pro"
+api_type = "gemini"
+model_id = "gemini-3.1-pro-preview"
+vision = true
+search = true

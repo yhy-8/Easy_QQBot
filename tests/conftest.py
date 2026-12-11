@@ -11,6 +11,8 @@ nonebot API（logger / get_driver / on_message / MessageSegment / FinishedExcept
 from __future__ import annotations
 
 import asyncio
+import copy
+import dataclasses
 import sys
 import types
 from pathlib import Path
@@ -235,6 +237,15 @@ _install_nonebot_stubs()
 
 import easy_ai  # noqa: E402  (必须在安装桩之后导入)
 
+_BASE_CONFIG = easy_ai.load_config(REPO_ROOT / "config.toml.example")
+
+
+def patch_config(monkeypatch, **overrides) -> easy_ai.AppConfig:
+    """用 dataclasses.replace 生成新 AppConfig 并替换 easy_ai.config。"""
+    updated = dataclasses.replace(easy_ai.config, **overrides)
+    monkeypatch.setattr(easy_ai, "config", updated)
+    return updated
+
 from nonebot.adapters.onebot.v11 import GroupMessageEvent  # noqa: E402
 
 
@@ -395,6 +406,7 @@ def _reset_plugin_state():
     """每个用例前后恢复插件全局可变状态，避免用例互相污染。"""
     import nonebot
 
+    easy_ai.config = copy.deepcopy(_BASE_CONFIG)
     easy_ai._group_session.clear()
     easy_ai._http_session = None
     easy_ai._bot_nickname = "AI助手"
@@ -406,6 +418,7 @@ def _reset_plugin_state():
         handler.fail_sends = 0
         handler.finish_calls = 0
     yield
+    run(easy_ai.chat_db.close())
     easy_ai._group_session.clear()
     easy_ai._http_session = None
 
@@ -424,9 +437,8 @@ TEST_GROUP = 10001
 def temp_db(monkeypatch, tmp_path):
     """初始化一个临时 SQLite 库，并把白名单限定为该测试群。"""
     db_path = tmp_path / "chat_history.db"
-    monkeypatch.setattr(easy_ai, "DB_PATH", str(db_path))
-    monkeypatch.setattr(easy_ai, "ALLOWED_GROUPS", [TEST_GROUP])
-    run(easy_ai.init_db())
+    patch_config(monkeypatch, db_path=str(db_path), allowed_groups=(TEST_GROUP,))
+    run(easy_ai.chat_db.init())
     return db_path
 
 

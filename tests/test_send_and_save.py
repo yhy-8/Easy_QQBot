@@ -8,13 +8,13 @@ import aiosqlite
 import pytest
 
 import easy_ai as ea
-from conftest import FakeBot, FakeEvent, MessageSegment, run
+from conftest import FakeBot, FakeEvent, MessageSegment, patch_config, run
 
 GROUP = 10001
 
 
 async def _chat_rows():
-    async with aiosqlite.connect(ea.DB_PATH) as db:
+    async with aiosqlite.connect(ea.config.db_path) as db:
         async with db.execute(f'SELECT content FROM "group_{GROUP}"') as cursor:
             return await cursor.fetchall()
 
@@ -27,7 +27,7 @@ def _formal_msg(text="正式正文"):
 # _send_loop
 # --------------------------------------------------------------------------
 def test_send_loop_retries_until_success(logger, monkeypatch):
-    monkeypatch.setattr(ea, "SEND_RETRY_INTERVAL", 0.01)
+    patch_config(monkeypatch, send_retry_interval=0.01)
     matcher = ea.chat_handler
     matcher.fail_sends = 3
     result = run(ea._send_loop(matcher, "msg", "测试"))
@@ -38,7 +38,7 @@ def test_send_loop_retries_until_success(logger, monkeypatch):
 
 
 def test_send_loop_records_last_error(monkeypatch):
-    monkeypatch.setattr(ea, "SEND_RETRY_INTERVAL", 0.01)
+    patch_config(monkeypatch, send_retry_interval=0.01)
     matcher = ea.chat_handler
     last_error = []
 
@@ -78,8 +78,8 @@ def test_formal_reply_saved_and_finishes(temp_db):
 
 
 def test_timeout_fallback_uses_napcat_reason(temp_db, monkeypatch):
-    monkeypatch.setattr(ea, "SEND_RETRY_TIMEOUT", 0.05)
-    monkeypatch.setattr(ea, "SEND_RETRY_INTERVAL", 0.01)
+    patch_config(monkeypatch, send_retry_timeout=0.05)
+    patch_config(monkeypatch, send_retry_interval=0.01)
     matcher = ea.chat_handler
     event = FakeEvent(group_id=GROUP, user_id=555)
     formal = _formal_msg("会被拦截")
@@ -101,8 +101,8 @@ def test_timeout_fallback_uses_napcat_reason(temp_db, monkeypatch):
 
 
 def test_timeout_fallback_empty_error_uses_exception_name(temp_db, monkeypatch):
-    monkeypatch.setattr(ea, "SEND_RETRY_TIMEOUT", 0.05)
-    monkeypatch.setattr(ea, "SEND_RETRY_INTERVAL", 0.01)
+    patch_config(monkeypatch, send_retry_timeout=0.05)
+    patch_config(monkeypatch, send_retry_interval=0.01)
     matcher = ea.chat_handler
     event = FakeEvent(group_id=GROUP, user_id=555)
     formal = _formal_msg("超时测试")
@@ -156,7 +156,7 @@ def test_save_failure_is_swallowed(temp_db, monkeypatch, logger):
 # 超时与备用提示
 # --------------------------------------------------------------------------
 def test_timeout_uses_fallback_and_saves_fallback(temp_db, monkeypatch):
-    monkeypatch.setattr(ea, "SEND_RETRY_TIMEOUT", 0.05)
+    patch_config(monkeypatch, send_retry_timeout=0.05)
     matcher = ea.chat_handler
     event = FakeEvent(group_id=GROUP)
     formal = _formal_msg("会被拦截")
@@ -179,7 +179,7 @@ def test_timeout_uses_fallback_and_saves_fallback(temp_db, monkeypatch):
 
 
 def test_timeout_without_fallback_does_not_finish(temp_db, monkeypatch):
-    monkeypatch.setattr(ea, "SEND_RETRY_TIMEOUT", 0.05)
+    patch_config(monkeypatch, send_retry_timeout=0.05)
     matcher = ea.chat_handler
     event = FakeEvent(group_id=GROUP)
 
@@ -194,7 +194,7 @@ def test_timeout_without_fallback_does_not_finish(temp_db, monkeypatch):
 
 
 def test_fallback_also_times_out_is_swallowed(temp_db, monkeypatch, logger):
-    monkeypatch.setattr(ea, "SEND_RETRY_TIMEOUT", 0.05)
+    patch_config(monkeypatch, send_retry_timeout=0.05)
     matcher = ea.chat_handler
     event = FakeEvent(group_id=GROUP)
 
@@ -226,7 +226,7 @@ def test_save_uses_cached_nickname_when_login_info_fails(temp_db, monkeypatch):
     assert len(run(_chat_rows())) == 1
 
     async def _names():
-        async with aiosqlite.connect(ea.DB_PATH) as db:
+        async with aiosqlite.connect(ea.config.db_path) as db:
             u = await (await db.execute('SELECT qq_nickname FROM "user_info" WHERE user_id = "999"')).fetchone()
             ug = await (await db.execute(
                 'SELECT group_nickname FROM "user_group_info" WHERE user_id = "999" AND group_id = ?',
@@ -246,7 +246,7 @@ def test_save_preserves_login_nickname_when_group_member_info_fails(temp_db):
         run(ea.send_and_save(bot, event, matcher, _formal_msg("正文"), is_finish=True))
 
     async def _names():
-        async with aiosqlite.connect(ea.DB_PATH) as db:
+        async with aiosqlite.connect(ea.config.db_path) as db:
             u = await (await db.execute('SELECT qq_nickname FROM "user_info" WHERE user_id = "999"')).fetchone()
             ug = await (await db.execute(
                 'SELECT group_nickname FROM "user_group_info" WHERE user_id = "999" AND group_id = ?',

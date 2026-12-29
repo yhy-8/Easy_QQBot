@@ -903,11 +903,15 @@ class OpenAIProtocol:
         return config["api_url"]
 
     @staticmethod
-    def build_headers(api_key: str) -> dict:
-        return {
+    def build_headers(api_key: str, api_url: str = "", session_id: str = "") -> dict:
+        headers = {
             "Content-Type": "application/json",
             "Authorization": f"Bearer {api_key}",
         }
+        if "opencode.ai" in api_url:
+            headers["x-opencode-session"] = session_id or "mybot"
+            headers["User-Agent"] = "mybot-qqbot/1.0"
+        return headers
 
     @staticmethod
     def build_tool_spec(name: str, description: str, parameters: dict) -> dict:
@@ -935,7 +939,8 @@ class OpenAIProtocol:
             selection: ModelSelection,
             system_prompt: str,
             final_prompt: str,
-            model_visuals: list[ResolvedVisual]
+            model_visuals: list[ResolvedVisual],
+            session_id: str = ""
     ) -> PreparedModelRequest:
         model_config = selection.config
         if selection.vision_enabled and model_visuals:
@@ -965,7 +970,7 @@ class OpenAIProtocol:
         return PreparedModelRequest(
             api_type=selection.api_type,
             api_url=selection.api_url,
-            headers=cls.build_headers(model_config["api_key"]),
+            headers=cls.build_headers(model_config["api_key"], selection.api_url, session_id),
             payload=payload,
             system_prompt=system_prompt,
             user_message_content=user_content,
@@ -1150,7 +1155,7 @@ class AnthropicProtocol:
         return f"{config['api_url'].rstrip('/')}/v1/messages"
 
     @staticmethod
-    def build_headers(api_key: str) -> dict:
+    def build_headers(api_key: str, api_url: str = "", session_id: str = "") -> dict:
         return {
             "Content-Type": "application/json",
             "x-api-key": api_key,
@@ -1180,7 +1185,8 @@ class AnthropicProtocol:
             selection: ModelSelection,
             system_prompt: str,
             final_prompt: str,
-            model_visuals: list[ResolvedVisual]
+            model_visuals: list[ResolvedVisual],
+            session_id: str = ""
     ) -> PreparedModelRequest:
         model_config = selection.config
         user_content: list[dict] = [{"type": "text", "text": final_prompt}]
@@ -1379,7 +1385,7 @@ class GeminiProtocol:
         return f"{config['api_url'].rstrip('/')}/{config['model_id']}:generateContent"
 
     @staticmethod
-    def build_headers(api_key: str) -> dict:
+    def build_headers(api_key: str, api_url: str = "", session_id: str = "") -> dict:
         return {
             "Content-Type": "application/json",
             "x-goog-api-key": api_key,
@@ -1405,7 +1411,8 @@ class GeminiProtocol:
             selection: ModelSelection,
             system_prompt: str,
             final_prompt: str,
-            model_visuals: list[ResolvedVisual]
+            model_visuals: list[ResolvedVisual],
+            session_id: str = ""
     ) -> PreparedModelRequest:
         model_config = selection.config
         parts: list[dict] = [{"text": final_prompt}]
@@ -2444,9 +2451,12 @@ async def get_dynamic_history_length(
 
     try:
         session = await get_http_session()
+        decision_url = protocol.build_url(model_config)
         async with session.post(
-                protocol.build_url(model_config),
-                headers=protocol.build_headers(model_config["api_key"]),
+                decision_url,
+                headers=protocol.build_headers(
+                    model_config["api_key"], decision_url, "mybot-history-decision"
+                ),
                 json=protocol.build_decision_payload(model_config, prompt),
                 timeout=aiohttp.ClientTimeout(total=config.dynamic_history_timeout),
         ) as resp:
@@ -3074,13 +3084,14 @@ class ChatService:
             selection: ModelSelection,
             system_prompt: str,
             final_prompt: str,
-            model_visuals: list[ResolvedVisual]
+            model_visuals: list[ResolvedVisual],
+            session_id: str = ""
     ) -> PreparedModelRequest:
         protocol = PROTOCOLS.get(selection.api_type)
         if protocol is None:
             raise UnsupportedAPITypeError(selection.api_type)
         return protocol.build_chat_request(
-            selection, system_prompt, final_prompt, model_visuals
+            selection, system_prompt, final_prompt, model_visuals, session_id
         )
 
     @staticmethod
@@ -3137,7 +3148,8 @@ class ChatService:
             bot, event, selection, user_input, qq_nickname, group_nickname, model_visuals
         )
         request = self.build_model_request(
-            selection, system_prompt, final_prompt, model_visuals
+            selection, system_prompt, final_prompt, model_visuals,
+            session_id=f"mybot-{event.group_id}",
         )
 
         session = await get_http_session()
@@ -3365,3 +3377,4 @@ async def handle_ai_chat(bot: Bot, event: GroupMessageEvent):
             MessageSegment.at(event.user_id) + f"（模型：{model_config['name']}）调用出错 \n错误信息：{e}",
             is_finish=True,
         )
+
